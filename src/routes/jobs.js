@@ -1433,12 +1433,17 @@ router.patch(
         return res.json({ success: true, data: { jobType: unchanged, jobTypes } });
       }
 
-      const programmingChanged = $set.isProgramming !== undefined
-        && $set.isProgramming !== Boolean(type.isProgramming);
-
       await JobType.findByIdAndUpdate(req.params.id, { $set });
-      if (programmingChanged) {
-        await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+      if ($set.isProgramming !== undefined) {
+        try {
+          await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+        } catch (syncError) {
+          console.error('FSR re-check after job type update failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Saved, but updating FSRs failed. Save again to retry.',
+          });
+        }
       }
       const jobTypes = await listJobTypesWithUsage();
       const updated = jobTypes.find((t) => t._id.toString() === req.params.id);
@@ -1475,7 +1480,15 @@ router.delete(
       });
       await JobType.findByIdAndDelete(req.params.id);
       if (usageCount > 0) {
-        await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+        try {
+          await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+        } catch (syncError) {
+          console.error('FSR re-check after job type delete failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Job type removed, but updating FSRs failed.',
+          });
+        }
       }
 
       const jobTypes = await listJobTypesWithUsage();

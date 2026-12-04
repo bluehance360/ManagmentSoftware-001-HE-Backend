@@ -129,15 +129,14 @@ router.put(
     }
 
     try {
-      const existing = await Customer.findById(req.params.id).select('fsrTemplate').lean();
-      if (!existing) {
-        return res.status(404).json({ success: false, error: 'Customer not found' });
+      const update = {};
+      for (const key of ['name', 'phone', 'email', 'address', 'firstPageRequired', 'fsrTemplate']) {
+        if (req.body[key] !== undefined) update[key] = req.body[key];
       }
-      const previousTemplate = existing.fsrTemplate || FSR_TEMPLATE.STANDARD;
 
       const customer = await Customer.findByIdAndUpdate(
         req.params.id,
-        req.body,
+        update,
         { new: true, runValidators: true }
       );
 
@@ -145,9 +144,16 @@ router.put(
         return res.status(404).json({ success: false, error: 'Customer not found' });
       }
 
-      const nextTemplate = customer.fsrTemplate || FSR_TEMPLATE.STANDARD;
-      if (req.body.fsrTemplate !== undefined && nextTemplate !== previousTemplate) {
-        await syncFsrForJobs(await findJobsForCustomer(customer._id));
+      if (req.body.fsrTemplate !== undefined) {
+        try {
+          await syncFsrForJobs(await findJobsForCustomer(customer._id));
+        } catch (syncError) {
+          console.error('FSR re-check after customer update failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Saved, but updating FSRs failed. Save again to retry.',
+          });
+        }
       }
 
       res.json({ success: true, data: customer });
