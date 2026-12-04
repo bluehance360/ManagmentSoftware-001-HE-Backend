@@ -1,9 +1,22 @@
 const express = require('express');
-const { body, validationResult } = require('express-validator');
+const { body, param, validationResult } = require('express-validator');
 const Customer = require('../models/Customer');
 const Job = require('../models/Job');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES } = require('../config/constants');
+const { isFsrTemplate, FSR_TEMPLATE } = require('../services/fsrRules');
+const {
+  findJobsForCustomer,
+  syncFsrForJobs,
+  previewFsrForCustomer,
+} = require('../services/FsrService');
+
+const fsrTemplateValidator = (value) => {
+  if (!isFsrTemplate(value)) {
+    throw new Error('Invalid fsrTemplate');
+  }
+  return true;
+};
 
 const router = express.Router();
 
@@ -17,7 +30,7 @@ router.get(
     try {
       const customers = await Customer.find()
         .sort({ name: 1 })
-        .select('name phone email address firstPageRequired');
+        .select('name phone email address firstPageRequired fsrTemplate');
       res.json({ success: true, data: customers });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
@@ -73,6 +86,7 @@ router.post(
     body('phone').optional().trim(),
     body('email').optional({ checkFalsy: true }).isEmail().withMessage('Invalid email').normalizeEmail(),
     body('address').optional().trim(),
+    body('fsrTemplate').optional().custom(fsrTemplateValidator),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -82,6 +96,7 @@ router.post(
 
     try {
       const customer = await Customer.create({
+        fsrTemplate: req.body.fsrTemplate || FSR_TEMPLATE.STANDARD,
         name: req.body.name,
         phone: req.body.phone || '',
         email: req.body.email || '',
@@ -105,6 +120,7 @@ router.put(
     body('email').optional({ checkFalsy: true }).isEmail().withMessage('Invalid email').normalizeEmail(),
     body('address').optional().trim(),
     body('firstPageRequired').optional().isBoolean().withMessage('firstPageRequired must be true or false'),
+    body('fsrTemplate').optional().custom(fsrTemplateValidator),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -113,6 +129,12 @@ router.put(
     }
 
     try {
+      const existing = await Customer.findById(req.params.id).select('fsrTemplate').lean();
+      if (!existing) {
+        return res.status(404).json({ success: false, error: 'Customer not found' });
+      }
+      const previousTemplate = existing.fsrTemplate || FSR_TEMPLATE.STANDARD;
+
       const customer = await Customer.findByIdAndUpdate(
         req.params.id,
         req.body,
@@ -123,7 +145,39 @@ router.put(
         return res.status(404).json({ success: false, error: 'Customer not found' });
       }
 
+      const nextTemplate = customer.fsrTemplate || FSR_TEMPLATE.STANDARD;
+      if (req.body.fsrTemplate !== undefined && nextTemplate !== previousTemplate) {
+        await syncFsrForJobs(await findJobsForCustomer(customer._id));
+      }
+
       res.json({ success: true, data: customer });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── POST /api/customers/:id/fsr-template/preview ─ counts only ──────
+router.post(
+  '/:id/fsr-template/preview',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('id').isMongoId().withMessage('Invalid customer ID'),
+    body('fsrTemplate').custom(fsrTemplateValidator),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    try {
+      const exists = await Customer.exists({ _id: req.params.id });
+      if (!exists) {
+        return res.status(404).json({ success: false, error: 'Customer not found' });
+      }
+      const summary = await previewFsrForCustomer(req.params.id, req.body.fsrTemplate);
+      res.json({ success: true, data: { summary } });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }

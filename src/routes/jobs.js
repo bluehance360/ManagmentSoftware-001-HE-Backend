@@ -30,6 +30,9 @@ const {
   normalizeLevitonExternalLink,
   attachFsrSummariesToJobs,
   syncFsrForJob,
+  syncFsrForJobs,
+  findJobsForJobType,
+  previewFsrForJobType,
   deleteFsrDocumentArtifacts,
   getFsrDocumentByJobId,
   buildJobSnapshot,
@@ -1339,6 +1342,48 @@ router.post(
   }
 );
 
+// ── POST /api/jobs/job-types/:id/fsr-preview (ADMIN, OFFICE_MANAGER) ─
+router.post(
+  '/job-types/:id/fsr-preview',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('id').isMongoId().withMessage('Invalid job type ID'),
+    body().custom((value) => {
+      const hasFlag = value && value.isProgramming !== undefined;
+      const hasRemove = value && value.remove !== undefined;
+      if (hasFlag === hasRemove) {
+        throw new Error('Send exactly one of isProgramming or remove');
+      }
+      if (hasFlag && typeof value.isProgramming !== 'boolean') {
+        throw new Error('isProgramming must be true or false');
+      }
+      if (hasRemove && value.remove !== true) {
+        throw new Error('remove must be true');
+      }
+      return true;
+    }),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    try {
+      const options = req.body.remove === true
+        ? { remove: true }
+        : { isProgramming: req.body.isProgramming };
+      const summary = await previewFsrForJobType(req.params.id, options);
+      if (!summary) {
+        return res.status(404).json({ success: false, error: 'Job type not found' });
+      }
+      res.json({ success: true, data: { summary } });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
 // ── PATCH /api/jobs/job-types/:id (ADMIN, OFFICE_MANAGER) ───────────
 router.patch(
   '/job-types/:id',
@@ -1388,7 +1433,13 @@ router.patch(
         return res.json({ success: true, data: { jobType: unchanged, jobTypes } });
       }
 
+      const programmingChanged = $set.isProgramming !== undefined
+        && $set.isProgramming !== Boolean(type.isProgramming);
+
       await JobType.findByIdAndUpdate(req.params.id, { $set });
+      if (programmingChanged) {
+        await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+      }
       const jobTypes = await listJobTypesWithUsage();
       const updated = jobTypes.find((t) => t._id.toString() === req.params.id);
 
@@ -1423,6 +1474,9 @@ router.delete(
         },
       });
       await JobType.findByIdAndDelete(req.params.id);
+      if (usageCount > 0) {
+        await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+      }
 
       const jobTypes = await listJobTypesWithUsage();
       res.json({
