@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { FSR_TEMPLATE } = require('../services/fsrRules');
 
 const customerSchema = new mongoose.Schema(
   {
@@ -27,6 +28,12 @@ const customerSchema = new mongoose.Schema(
     firstPageRequired: {
       type: Boolean,
       default: false,
+    },
+    /** FSR form used on this customer's programming jobs. */
+    fsrTemplate: {
+      type: String,
+      enum: Object.values(FSR_TEMPLATE),
+      default: FSR_TEMPLATE.STANDARD,
     },
   },
   { timestamps: true }
