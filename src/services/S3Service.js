@@ -1,4 +1,4 @@
-const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand, ListObjectsV2Command } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 const REGION = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
@@ -111,9 +111,54 @@ async function headObject(key) {
   return s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
 }
 
-async function deleteObject(key) {
+function isS3DeleteDisabled(env = process.env) {
+  return env.S3_DELETE_DISABLED === 'true';
+}
+
+function fsrFolderPrefix(jobId) {
+  const id = String(jobId);
+  if (!/^[0-9a-fA-F]{24}$/.test(id)) {
+    throw new Error('Invalid job id for FSR folder');
+  }
+  return `jobs/${id}/fsr/`;
+}
+
+async function listObjectKeys(prefix) {
+  if (typeof prefix !== 'string' || !prefix.startsWith('jobs/')) {
+    throw new Error('Refusing to list S3 keys outside jobs/');
+  }
   ensureS3Config();
-  return s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+  const keys = [];
+  let ContinuationToken;
+  do {
+    const res = await s3.send(
+      new ListObjectsV2Command({ Bucket: BUCKET, Prefix: prefix, ContinuationToken })
+    );
+    for (const obj of res.Contents || []) keys.push(obj.Key);
+    ContinuationToken = res.IsTruncated ? res.NextContinuationToken : undefined;
+  } while (ContinuationToken);
+  return keys;
+}
+
+async function deleteObject(key) {
+  // Checked before ensureS3Config: dev shares prod's bucket and must never delete.
+  if (isS3DeleteDisabled(process.env)) {
+    console.log(`[S3] delete skipped (S3_DELETE_DISABLED): ${key}`);
+    return { skipped: true };
+  }
+  ensureS3Config();
+  await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+  return { skipped: false };
+}
+
+async function deleteFsrFolder(jobId) {
+  const keys = await listObjectKeys(fsrFolderPrefix(jobId));
+  let skipped = false;
+  for (const key of keys) {
+    const res = await deleteObject(key);
+    if (res.skipped) skipped = true;
+  }
+  return { keys, skipped };
 }
 
 module.exports = {
@@ -125,4 +170,8 @@ module.exports = {
   getDownloadUrl,
   headObject,
   deleteObject,
+  isS3DeleteDisabled,
+  fsrFolderPrefix,
+  listObjectKeys,
+  deleteFsrFolder,
 };
