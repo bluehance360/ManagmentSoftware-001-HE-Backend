@@ -1,9 +1,8 @@
 const express = require('express');
 const FsrDocument = require('../models/FsrDocument');
-const FsrSignatureRequest = require('../models/FsrSignatureRequest');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES } = require('../config/constants');
-const { formatFsrDocument, FSR_STATUS } = require('../services/FsrService');
+const { formatFsrDocument, FSR_STATUS, resetFsrDocument } = require('../services/FsrService');
 const { getIO } = require('../socket');
 
 const router = express.Router();
@@ -96,20 +95,13 @@ router.delete(
         return res.status(404).json({ success: false, error: 'FSR document not found' });
       }
 
-      await FsrSignatureRequest.updateMany(
-        { fsrDocument: doc._id, status: 'PENDING' },
-        { $set: { status: 'CANCELLED' } }
-      );
-
-      doc.status = FSR_STATUS.NOT_STARTED;
-      doc.submissionData = undefined;
-      doc.draftSignatures = {};
-      doc.assets = [];
-      doc.jobSnapshot = undefined;
-      doc.submittedBy = null;
-      doc.submittedAt = null;
-      doc.seenBy = [];
-      await doc.save();
+      const resetDoc = await resetFsrDocument(doc, doc.templateKey);
+      if (!resetDoc) {
+        return res.status(409).json({
+          success: false,
+          error: 'This FSR was just submitted. Refresh and try again.',
+        });
+      }
 
       const io = getIO();
       if (io) io.emit('jobs:updated');

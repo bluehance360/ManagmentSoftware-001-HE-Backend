@@ -68,7 +68,7 @@ router.get('/verify/:token', async (req, res) => {
     if (!request) {
       return res.status(404).json({
         success: false,
-        error: 'Invalid signature link',
+        error: 'This signature request is no longer active. If you think this is a mistake, please contact Hosanna Electric.',
       });
     }
 
@@ -104,7 +104,7 @@ router.post('/:token/submit', async (req, res) => {
   try {
     const request = await FsrSignatureRequest.findOne({ token: req.params.token });
     if (!request) {
-      return res.status(404).json({ success: false, error: 'Invalid signature link' });
+      return res.status(404).json({ success: false, error: 'This signature request is no longer active. If you think this is a mistake, please contact Hosanna Electric.' });
     }
 
     await expireRequestIfNeeded(request);

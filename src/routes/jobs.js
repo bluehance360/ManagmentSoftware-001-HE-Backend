@@ -27,15 +27,13 @@ const {
 const {
   FSR_TEMPLATE,
   FSR_STATUS,
-  FSR_TEMPLATE_SOURCE,
   normalizeLevitonExternalLink,
   attachFsrSummariesToJobs,
-  createFsrDocumentForJob,
+  syncFsrForJob,
+  deleteFsrDocumentArtifacts,
   getFsrDocumentByJobId,
-  syncUnsubmittedFsrDocumentForJob,
   buildJobSnapshot,
   formatFsrDocument,
-  resolveFsrTemplateForJobType,
 } = require('../services/FsrService');
 const {
   FSR_SIGNATURE_REQUEST_STATUS,
@@ -1570,7 +1568,7 @@ router.post(
       await ensureJobTypeSaved(req.body.jobType);
 
       const job = await JobService.createJob(req.body, req.user._id);
-      await createFsrDocumentForJob(job, {
+      await syncFsrForJob(job, {
         levitonExternalLink: req.body.levitonExternalFsrLink,
       });
       await attachFsrSummariesToJobs([job]);
@@ -1961,101 +1959,6 @@ router.patch(
 
       broadcastJobUpdate();
       return res.json({ success: true, data: await attachAssetUrlsToFsrData(formatFsrDocument(fsrDoc)) });
-    } catch (error) {
-      const status = error.status || 500;
-      return res.status(status).json({ success: false, error: error.message });
-    }
-  }
-);
-
-// ── PATCH /api/jobs/:id/fsr/template ────────────────────────────────
-router.patch(
-  '/:id/fsr/template',
-  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
-  [
-    body('templateKey')
-      .isString()
-      .custom((value) => Object.values(FSR_TEMPLATE).includes(value))
-      .withMessage('templateKey must be a valid FSR template'),
-    body('levitonExternalLink').optional().isString().withMessage('levitonExternalLink must be a string'),
-  ],
-  async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ success: false, errors: errors.array() });
-    }
-
-    try {
-      const job = await Job.findById(req.params.id)
-        .select(
-          '_id title address customer customerName companyName jobType programmingSubtype assignedTechnician secondaryAssignedTechnician status parentJob jobVisitKind'
-        )
-        .populate('customer', 'name address')
-        .populate('assignedTechnician', 'name email')
-        .populate('secondaryAssignedTechnician', 'name email')
-        .populate('parentJob', 'assignedTechnician secondaryAssignedTechnician');
-      if (!job) return res.status(404).json({ success: false, error: 'Job not found' });
-
-      const fsrDoc = await getFsrDocumentByJobId(job._id);
-      if (!fsrDoc) {
-        return res.status(404).json({ success: false, error: 'No FSR document is attached to this job' });
-      }
-      if (fsrDoc.status === FSR_STATUS.SUBMITTED) {
-        return res.status(400).json({ success: false, error: 'Submitted FSRs are read-only' });
-      }
-
-      const nextTemplateKey = req.body.templateKey;
-      if (fsrDoc.templateKey === nextTemplateKey) {
-        return res.json({
-          success: true,
-          data: await buildFsrResponseData(job, fsrDoc),
-          meta: { changed: false },
-        });
-      }
-
-      const previousTemplateLabel = formatFsrDocument(fsrDoc).templateLabel;
-      const defaultTemplateKey = resolveFsrTemplateForJobType(job.jobType, {
-        programmingSubtype: job.programmingSubtype,
-      });
-
-      fsrDoc.templateKey = nextTemplateKey;
-      fsrDoc.templateSource =
-        nextTemplateKey === defaultTemplateKey
-          ? FSR_TEMPLATE_SOURCE.AUTO
-          : FSR_TEMPLATE_SOURCE.MANUAL_OVERRIDE;
-      fsrDoc.status = FSR_STATUS.NOT_STARTED;
-      fsrDoc.jobSnapshot = undefined;
-      fsrDoc.submissionData = undefined;
-      fsrDoc.draftSignatures = {};
-      fsrDoc.assets = [];
-      fsrDoc.submittedBy = null;
-      fsrDoc.submittedAt = null;
-      fsrDoc.levitonExternalLink =
-        nextTemplateKey === FSR_TEMPLATE.LEVITON_EXTERNAL
-          ? normalizeLevitonExternalLink(req.body.levitonExternalLink)
-          : '';
-
-      await fsrDoc.save();
-      await cancelPendingSignatureRequestsForFsr(
-        fsrDoc._id,
-        FSR_SIGNATURE_REQUEST_STATUS.CANCELLED
-      );
-
-      createNotification({
-        type: 'JOB_FSR_TEMPLATE_CHANGED',
-        message: `${actorWithRole(req.user)} changed the FSR for job "${job.title}" from ${previousTemplateLabel} to ${formatFsrDocument(fsrDoc).templateLabel}.`,
-        jobId: job._id,
-        recipientIds: getVisibleFsrTechnicianRecipientIds(job, fsrDoc),
-        recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
-        excludeUserId: req.user._id,
-      });
-
-      broadcastJobUpdate();
-      return res.json({
-        success: true,
-        data: await buildFsrResponseData(job, fsrDoc),
-        meta: { changed: true },
-      });
     } catch (error) {
       const status = error.status || 500;
       return res.status(status).json({ success: false, error: error.message });
@@ -2868,7 +2771,7 @@ router.post(
         { path: 'parentJob', select: 'title scheduledDate status' },
       ]);
       const parentFsrDoc = await getFsrDocumentByJobId(parent._id);
-      await createFsrDocumentForJob(child, {
+      await syncFsrForJob(child, {
         levitonExternalLink: parentFsrDoc?.levitonExternalLink || '',
       });
       await attachFsrSummariesToJobs([child]);
@@ -3993,7 +3896,6 @@ router.delete(
       const fsrDoc = await getFsrDocumentByJobId(req.params.id);
 
       const s3Keys = [
-        ...(fsrDoc?.assets || []).filter((a) => a?.key).map((a) => a.key),
         ...(job.documents || []).filter((d) => d?.key).map((d) => d.key),
         ...(job.assignmentDocumentRequirements || [])
           .filter((r) => r?.document?.key)
@@ -4008,6 +3910,7 @@ router.delete(
       if (fsrDoc) {
         await fsrDoc.deleteOne();
       }
+      await deleteFsrDocumentArtifacts({ _id: fsrDoc?._id, job: job._id });
       await deleteReceiptsForJob(job._id).catch((err) =>
         console.error('Failed to delete receipts for deleted job:', err.message)
       );
@@ -4136,7 +4039,7 @@ router.put(
       if (result.error) {
         return res.status(result.status).json({ success: false, error: result.error });
       }
-      await syncUnsubmittedFsrDocumentForJob(result.data, {
+      await syncFsrForJob(result.data, {
         levitonExternalLink: levitonExternalFsrLink,
       });
       await attachFsrSummariesToJobs([result.data]);
