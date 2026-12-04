@@ -303,6 +303,14 @@ function printSummary(label, summary) {
 async function run({ apply }) {
   console.log(`[fsr:cleanup] database "${mongoose.connection.name}" — ${apply ? 'APPLY' : 'DRY RUN (writes nothing)'}`);
 
+  // Before any write (and any read): dev shares prod's S3 bucket.
+  try {
+    C.assertS3DeletesDisabled(process.env);
+  } catch (err) {
+    if (apply) throw err;
+    console.log('WARNING: S3_DELETE_DISABLED is not "true"; --apply would refuse to run.');
+  }
+
   const [customers, jobTypes, settings, jobs, fsrDocCount] = await Promise.all([
     Customer.find({}).select('name fsrTemplate').lean(),
     JobType.find({}).select('name normalizedName isProgramming programmingDocumentRequirements').lean(),

@@ -13,6 +13,15 @@ function assertNotProduction(dbName) {
   }
 }
 
+// --apply resets FSRs (which deletes their S3 folders) and deletes orphan files, and dev
+// shares prod's bucket: refuse unless the S3 delete guard is on. Same rule as
+// S3Service.isS3DeleteDisabled (exact string "true"); not required here to stay pure.
+function assertS3DeletesDisabled(env) {
+  if (!env || env.S3_DELETE_DISABLED !== 'true') {
+    throw new Error('Aborted before any write: S3_DELETE_DISABLED must be true for this dev-only cleanup.');
+  }
+}
+
 // Customer id → FSR template. Every other customer gets STANDARD.
 const CUSTOMER_FSR_TEMPLATES = {
   '69af2bc4caf6a86af8a46c85': 'KORE', // Kore Logix, LLC
@@ -65,6 +74,7 @@ function canApplyPlan(summary) {
 module.exports = {
   PROD_DB_NAME,
   assertNotProduction,
+  assertS3DeletesDisabled,
   CUSTOMER_FSR_TEMPLATES,
   JOB_TYPE_PROGRAMMING,
   JOB_TYPES_TO_DELETE,

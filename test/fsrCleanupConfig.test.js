@@ -33,3 +33,9 @@ test('apply gate: only the approved plan or a re-run that changes no FSR', () =>
   assert.equal(C.canApplyPlan({ create: 0, reset: 0, remove: 1, keptSubmitted: 0, unchanged: 25 }), false);
   assert.equal(C.canApplyPlan(undefined), false);
 });
+test('--apply needs the S3 delete guard on', () => {
+  assert.doesNotThrow(() => C.assertS3DeletesDisabled({ S3_DELETE_DISABLED: 'true' }));
+  assert.throws(() => C.assertS3DeletesDisabled({}), /S3_DELETE_DISABLED/);
+  assert.throws(() => C.assertS3DeletesDisabled({ S3_DELETE_DISABLED: 'false' }), /S3_DELETE_DISABLED/);
+  assert.throws(() => C.assertS3DeletesDisabled({ S3_DELETE_DISABLED: 'TRUE' }), /S3_DELETE_DISABLED/);
+});
