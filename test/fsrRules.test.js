@@ -55,3 +55,24 @@ test('nextLevitonLink keeps, clears or normalizes', () => {
   assert.equal(R.nextLevitonLink({ currentLink: 'x', templateKey: 'LEVITON_EXTERNAL', providedLink: 'leviton.com/f' }),
     'https://leviton.com/f');
 });
+test('fsrIdentity matches the web draft identity (resetAt as JSON gives it)', () => {
+  const resetAt = new Date('2026-12-05T10:11:12.345Z');
+  const doc = { _id: { toString: () => 'abc123' }, resetAt };
+  const json = JSON.parse(JSON.stringify({ _id: 'abc123', resetAt }));
+  assert.equal(R.fsrIdentity(doc), `${json._id}:${json.resetAt || ''}`);
+  assert.equal(R.fsrIdentity(doc), 'abc123:2026-12-05T10:11:12.345Z');
+  assert.equal(R.fsrIdentity({ _id: 'abc123', resetAt: null }), 'abc123:');
+  assert.equal(R.fsrIdentity(null), '');
+});
+test('isStaleFsrSubmit: a changed form or identity is stale; old clients are not', () => {
+  const doc = { _id: 'f1', templateKey: 'KORE', resetAt: new Date('2026-12-05T00:00:00.000Z') };
+  const identity = 'f1:2026-12-05T00:00:00.000Z';
+  assert.equal(R.isStaleFsrSubmit(doc, {}), false);
+  assert.equal(R.isStaleFsrSubmit(doc), false);
+  assert.equal(R.isStaleFsrSubmit(doc, { templateKey: null, fsrIdentity: null }), false);
+  assert.equal(R.isStaleFsrSubmit(doc, { templateKey: 'KORE', fsrIdentity: identity }), false);
+  assert.equal(R.isStaleFsrSubmit(doc, { templateKey: 'STANDARD', fsrIdentity: identity }), true);
+  assert.equal(R.isStaleFsrSubmit(doc, { templateKey: 'KORE', fsrIdentity: 'f1:' }), true);
+  assert.equal(R.isStaleFsrSubmit(doc, { fsrIdentity: 'f2:2026-12-05T00:00:00.000Z' }), true);
+  assert.equal(R.isStaleFsrSubmit(doc, { templateKey: 'STANDARD' }), true);
+});

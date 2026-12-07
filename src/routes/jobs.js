@@ -38,6 +38,7 @@ const {
   buildJobSnapshot,
   formatFsrDocument,
 } = require('../services/FsrService');
+const { isStaleFsrSubmit } = require('../services/fsrRules');
 const {
   FSR_SIGNATURE_REQUEST_STATUS,
   getSignatureRequestDefinition,
@@ -1322,7 +1323,7 @@ router.post(
 
       const defaults = await getProgrammingRequirementDefaults();
       const isProgramming = Boolean(req.body.isProgramming);
-      await ensureJobTypeSaved(normalizedName, {
+      const saved = await ensureJobTypeSaved(normalizedName, {
         certificationRequired: Boolean(req.body.certificationRequired),
         isProgramming,
         documentRequirements: sanitizeDocumentRequirements(req.body.documentRequirements),
@@ -1332,6 +1333,21 @@ router.post(
           )
           : sanitizeProgrammingRequirements(req.body.programmingDocumentRequirements),
       });
+      // Jobs may already use this name (job type text is free-form): a new programming
+      // type gives them their FSR, as turning programming on does in PATCH. A retry of a
+      // failed re-check finds the type already saved and runs the re-check again.
+      if (isProgramming && saved?.isProgramming) {
+        try {
+          const jobs = await findJobsForJobType(saved.normalizedName);
+          if (jobs.length) await syncFsrForJobs(jobs);
+        } catch (syncError) {
+          console.error('FSR re-check after job type create failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Saved, but updating FSRs failed. Save again to retry.',
+          });
+        }
+      }
       const jobTypes = await listJobTypesWithUsage();
       const created = jobTypes.find((item) => item.name.toLowerCase() === normalizedName.toLowerCase());
 
@@ -2133,7 +2149,11 @@ router.post(
 // ── POST /api/jobs/:id/fsr/submit ───────────────────────────────────
 router.post(
   '/:id/fsr/submit',
-  [body('submissionData').optional().isObject().withMessage('submissionData must be an object')],
+  [
+    body('submissionData').optional().isObject().withMessage('submissionData must be an object'),
+    body('templateKey').optional({ values: 'null' }).isString().withMessage('templateKey must be a string'),
+    body('fsrIdentity').optional({ values: 'null' }).isString().withMessage('fsrIdentity must be a string'),
+  ],
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -2166,6 +2186,18 @@ router.post(
       }
       if (fsrDoc.status === FSR_STATUS.SUBMITTED) {
         return res.status(400).json({ success: false, error: 'This FSR has already been submitted' });
+      }
+      // The form was filled in for an FSR the office has since reset (new form or same form).
+      if (
+        isStaleFsrSubmit(fsrDoc, {
+          templateKey: req.body.templateKey,
+          fsrIdentity: req.body.fsrIdentity,
+        })
+      ) {
+        return res.status(409).json({
+          success: false,
+          error: 'This FSR was changed by the office. Refresh and try again.',
+        });
       }
       // The external link is only required when the Leviton FSR is completed via the link option.
       if (

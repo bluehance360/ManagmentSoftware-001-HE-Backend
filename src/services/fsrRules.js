@@ -101,6 +101,22 @@ function nextLevitonLink({ currentLink, templateKey, providedLink }) {
   return normalizeLevitonExternalLink(currentLink);
 }
 
+// One FSR "life": every reset gives the FSR a new identity. Same string as the web's
+// getFsrDraftIdentity, which reads resetAt as the ISO string JSON gives for a Date.
+function fsrIdentity(fsrDoc) {
+  if (!fsrDoc) return '';
+  const resetAt = fsrDoc.resetAt ? new Date(fsrDoc.resetAt).toISOString() : '';
+  return `${fsrDoc._id}:${resetAt}`;
+}
+
+// A submit may name the FSR it was filled in for. Old clients send neither field and are
+// never treated as stale.
+function isStaleFsrSubmit(fsrDoc, { templateKey, fsrIdentity: identity } = {}) {
+  if (templateKey != null && templateKey !== fsrDoc.templateKey) return true;
+  if (identity != null && identity !== fsrIdentity(fsrDoc)) return true;
+  return false;
+}
+
 module.exports = {
   FSR_TEMPLATE,
   FSR_STATUS,
@@ -115,4 +131,6 @@ module.exports = {
   withJobTypeProgramming,
   summarizePlans,
   nextLevitonLink,
+  fsrIdentity,
+  isStaleFsrSubmit,
 };
