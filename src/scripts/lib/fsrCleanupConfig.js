@@ -71,6 +71,21 @@ function canApplyPlan(summary) {
   return matchesExpectedPlan(summary) || isNoOpPlan(summary);
 }
 
+const PLAN_VERDICT = {
+  MATCHES: 'MATCHES EXPECTED',
+  DIFFERS: 'DIFFERS FROM EXPECTED',
+  NO_OP: 'NO-OP (already applied)',
+  BLOCKED: 'BLOCKED',
+};
+
+// The label printed after the plan summary. PROBLEMS make --apply abort, so they win.
+function planVerdict(summary, { problems = [] } = {}) {
+  if (problems && problems.length) return PLAN_VERDICT.BLOCKED;
+  if (matchesExpectedPlan(summary)) return PLAN_VERDICT.MATCHES;
+  if (isNoOpPlan(summary)) return PLAN_VERDICT.NO_OP;
+  return PLAN_VERDICT.DIFFERS;
+}
+
 module.exports = {
   PROD_DB_NAME,
   assertNotProduction,
@@ -84,4 +99,6 @@ module.exports = {
   matchesExpectedPlan,
   isNoOpPlan,
   canApplyPlan,
+  PLAN_VERDICT,
+  planVerdict,
 };

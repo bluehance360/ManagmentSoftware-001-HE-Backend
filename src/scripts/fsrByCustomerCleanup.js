@@ -12,6 +12,9 @@
  *
  * Refuses to run against production (hosannaElectric). Sends no notifications,
  * push messages or emails. The dry run computes the post-cleanup result in memory.
+ *
+ * The summary line ends with a verdict: MATCHES EXPECTED, DIFFERS FROM EXPECTED,
+ * NO-OP (already applied), or BLOCKED (PROBLEMS found; exits 1, dry run included).
  */
 
 require('../config/env');
@@ -293,13 +296,13 @@ function jobIdsWithFsrAfterPlan(entries) {
   return ids;
 }
 
-function printSummary(label, summary) {
-  const verdict = C.matchesExpectedPlan(summary) ? 'MATCHES EXPECTED' : 'DIFFERS FROM EXPECTED';
-  console.log(`${label}${JSON.stringify(summary)} ${verdict}`);
+function printSummary(label, summary, problems = []) {
+  console.log(`${label}${JSON.stringify(summary)} ${C.planVerdict(summary, { problems })}`);
 }
 
 // ── Main ─────────────────────────────────────────────────────────────
 
+// Returns the process exit code: 1 when the dry run found PROBLEMS (BLOCKED).
 async function run({ apply }) {
   console.log(`[fsr:cleanup] database "${mongoose.connection.name}" — ${apply ? 'APPLY' : 'DRY RUN (writes nothing)'}`);
 
@@ -351,13 +354,20 @@ async function run({ apply }) {
     console.log('\n== D. Orphan FSR files (would be deleted) ==');
     for (const key of orphans) console.log(`  ${key}`);
     console.log('\nDRY RUN: nothing was written. Re-run with --apply only after the owner approves.');
-    printSummary('', summary);
+    printSummary('', summary, problems);
     console.log(`${orphans.length} orphan FSR files (expected ${C.EXPECTED_ORPHAN_FILES})`);
-    return;
+    if (problems.length) {
+      console.log('BLOCKED: --apply would abort before any write. Fix the PROBLEMS above first.');
+      return 1;
+    }
+    return 0;
   }
 
   // ── Apply: every check passes before the first write ──
-  if (problems.length) throw new Error(`Aborted before any write: ${problems.join('; ')}`);
+  if (problems.length) {
+    printSummary('Plan: ', summary, problems);
+    throw new Error(`Aborted before any write: ${problems.join('; ')}`);
+  }
   if (!C.canApplyPlan(summary)) {
     printSummary('Plan: ', summary);
     throw new Error('Aborted before any write: the plan is neither the approved one nor a no-op re-run.');
@@ -398,6 +408,7 @@ async function run({ apply }) {
   printSummary('', summary);
   console.log(`After apply (fresh dry run): ${JSON.stringify(after.summary)}`);
   console.log(`${orphans.length} orphan FSR files (expected ${C.EXPECTED_ORPHAN_FILES})`);
+  return 0;
 }
 
 (async () => {
@@ -406,7 +417,7 @@ async function run({ apply }) {
     const args = parseArgs(process.argv.slice(2));
     await connect();
     C.assertNotProduction(mongoose.connection.name);
-    await run(args);
+    exitCode = await run(args);
   } catch (err) {
     console.error(`[fsr:cleanup] ${err.message}`);
     exitCode = 1;

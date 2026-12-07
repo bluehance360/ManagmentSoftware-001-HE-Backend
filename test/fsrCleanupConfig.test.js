@@ -39,3 +39,15 @@ test('--apply needs the S3 delete guard on', () => {
   assert.throws(() => C.assertS3DeletesDisabled({ S3_DELETE_DISABLED: 'false' }), /S3_DELETE_DISABLED/);
   assert.throws(() => C.assertS3DeletesDisabled({ S3_DELETE_DISABLED: 'TRUE' }), /S3_DELETE_DISABLED/);
 });
+test('verdict: BLOCKED on problems, else matches / no-op / differs', () => {
+  const noOp = { create: 0, reset: 0, remove: 0, keptSubmitted: 0, unchanged: 26, changedOnFinishedJobs: 0 };
+  assert.equal(C.planVerdict({ ...C.EXPECTED_PLAN, changedOnFinishedJobs: 6 }), 'MATCHES EXPECTED');
+  assert.equal(C.planVerdict(noOp), 'NO-OP (already applied)');
+  assert.equal(C.planVerdict(noOp, { problems: [] }), 'NO-OP (already applied)');
+  assert.equal(C.planVerdict({ ...C.EXPECTED_PLAN, create: 7 }), 'DIFFERS FROM EXPECTED');
+  assert.equal(C.planVerdict(undefined), 'DIFFERS FROM EXPECTED');
+  const problems = ['job type "kore" is used by 1 job(s); it cannot be deleted'];
+  assert.equal(C.planVerdict(C.EXPECTED_PLAN, { problems }), 'BLOCKED');
+  assert.equal(C.planVerdict(noOp, { problems }), 'BLOCKED');
+  assert.equal(C.planVerdict({ ...C.EXPECTED_PLAN, create: 7 }, { problems }), 'BLOCKED');
+});
