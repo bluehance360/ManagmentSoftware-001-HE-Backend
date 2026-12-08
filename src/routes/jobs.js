@@ -34,6 +34,7 @@ const {
   attachFsrSummariesToJobs,
   syncFsrForJob,
   syncFsrForJobs,
+  openPastJobFsrsToTechs,
   findJobsForJobType,
   previewFsrForJobType,
   deleteFsrDocumentArtifacts,
@@ -41,7 +42,7 @@ const {
   buildJobSnapshot,
   formatFsrDocument,
 } = require('../services/FsrService');
-const { isStaleFsrSubmit } = require('../services/fsrRules');
+const { isStaleFsrSubmit, techCanUnlockFsr } = require('../services/fsrRules');
 const {
   FSR_SIGNATURE_REQUEST_STATUS,
   getSignatureRequestDefinition,
@@ -1685,6 +1686,7 @@ router.post(
       await syncFsrForJob(job, {
         levitonExternalLink: req.body.levitonExternalFsrLink,
       });
+      if (job.isPastJob) await openPastJobFsrsToTechs({ jobId: job._id });
       let follower = null;
       if (title24Type) {
         follower = await LinkedJobService.createFollowerFor(job, title24Type.name, req.user._id, req.body.title24Title);
@@ -1693,7 +1695,7 @@ router.post(
       await attachFsrSummariesToJobs([job]);
       await LinkedJobService.attachLinkInfo(job);
 
-      // Notify admins and managers (technicians are not notified about past jobs)
+      // Notify admins and managers (a past job's technician is told only about its FSR, above)
       createNotification({
         type: 'JOB_CREATED',
         message: job.isPastJob
@@ -1957,7 +1959,7 @@ router.post('/:id/fsr/open', async (req, res) => {
   try {
     const job = await Job.findById(req.params.id)
       .select(
-        '_id title address customer customerName companyName assignedTechnician secondaryAssignedTechnician status parentJob jobVisitKind'
+        '_id title address customer customerName companyName assignedTechnician secondaryAssignedTechnician status parentJob jobVisitKind isPastJob'
       )
       .populate('customer', 'name address')
       .populate('assignedTechnician', 'name email')
@@ -1977,7 +1979,8 @@ router.post('/:id/fsr/open', async (req, res) => {
     let technicianVisibleUnlocked = false;
 
     if (req.user.role === ROLES.TECHNICIAN && !fsrDoc.technicianVisible) {
-      if (job.status !== JOB_STATUS.IN_PROGRESS) {
+      // A past job stays Completed: its technician can still open and submit the FSR.
+      if (!techCanUnlockFsr(job)) {
         return res.status(403).json({
           success: false,
           error: 'The FSR is only accessible while the job is in progress.',
@@ -4321,6 +4324,7 @@ router.put(
       await syncFsrForJob(result.data, {
         levitonExternalLink: levitonExternalFsrLink,
       });
+      if (existingJob.isPastJob) await openPastJobFsrsToTechs({ jobId: result.data._id });
       await attachFsrSummariesToJobs([result.data]);
       if (req.body.scheduledDate !== undefined) {
         // A waiting Title 24 job keeps the programming job's (or its return visit's) date.

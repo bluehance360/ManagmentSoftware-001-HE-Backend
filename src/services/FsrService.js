@@ -19,7 +19,10 @@ const {
   withJobTypeProgramming,
   summarizePlans,
   nextLevitonLink,
+  pastJobFsrOpensToTech,
+  pastJobFsrOpenMessage,
 } = require('./fsrRules');
+const { createNotification } = require('./NotificationService');
 
 const FSR_TEMPLATE_SOURCE = {
   AUTO: 'AUTO',
@@ -323,6 +326,41 @@ async function syncFsrForJob(job, { levitonExternalLink } = {}) {
   return result || null;
 }
 
+/**
+ * Past jobs: open the FSR to the assigned technician (the job stays Completed) and tell them.
+ * Run when a past job is recorded or edited, and by the scheduler (which also catches past jobs
+ * recorded before this existed, and FSRs re-created later). Each FSR is opened atomically, so two
+ * runs never notify twice. Returns how many FSRs were opened.
+ */
+async function openPastJobFsrsToTechs({ jobId } = {}) {
+  const filter = { technicianVisible: { $ne: true }, status: { $ne: FSR_STATUS.SUBMITTED } };
+  if (jobId) filter.job = jobId;
+  const fsrDocs = await FsrDocument.find(filter)
+    .select('_id job')
+    .populate('job', '_id title status isPastJob assignedTechnician secondaryAssignedTechnician')
+    .lean();
+
+  let opened = 0;
+  for (const fsrDoc of fsrDocs) {
+    const job = fsrDoc.job;
+    if (!pastJobFsrOpensToTech(job)) continue;
+    const unlocked = await FsrDocument.findOneAndUpdate(
+      { _id: fsrDoc._id, technicianVisible: { $ne: true }, status: { $ne: FSR_STATUS.SUBMITTED } },
+      { $set: { technicianVisible: true, technicianVisibleAt: new Date() } },
+      { new: true }
+    );
+    if (!unlocked) continue;
+    opened += 1;
+    await createNotification({
+      type: 'JOB_FSR_PAST_JOB_OPEN',
+      message: pastJobFsrOpenMessage(job),
+      jobId: job._id,
+      recipientIds: [job.assignedTechnician, job.secondaryAssignedTechnician].filter(Boolean),
+    });
+  }
+  return opened;
+}
+
 async function previewFsrForCustomer(customerId, fsrTemplate) {
   const [jobs, ctx] = await Promise.all([findJobsForCustomer(customerId), loadFsrRuleContext()]);
   const { summary } = await syncFsrForJobs(jobs, {
@@ -411,4 +449,5 @@ module.exports = {
   deleteFsrDocumentArtifacts,
   previewFsrForCustomer,
   previewFsrForJobType,
+  openPastJobFsrsToTechs,
 };

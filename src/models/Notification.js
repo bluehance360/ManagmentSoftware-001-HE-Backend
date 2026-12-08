@@ -44,6 +44,7 @@ const notificationSchema = new mongoose.Schema(
         'JOB_STARTED_DOCS_PENDING',
         'JOB_FSR_REMINDER_TECH',
         'JOB_FSR_REMINDER_ADMIN',
+        'JOB_FSR_PAST_JOB_OPEN',
         'JOB_RECEIPT_SUBMITTED',
         'JOB_RECEIPT_UPDATED',
         'JOB_RECEIPT_DELETED',

@@ -117,6 +117,28 @@ function isStaleFsrSubmit(fsrDoc, { templateKey, fsrIdentity: identity } = {}) {
   return false;
 }
 
+// ── Past jobs: recorded as Completed; the assigned technician fills in the FSR ──
+
+/** A technician may open (unlock) a job's FSR: while the job is in progress, or any time for a past job. */
+function techCanUnlockFsr(job) {
+  return job?.status === 'IN_PROGRESS' || Boolean(job?.isPastJob);
+}
+
+/** A past job whose FSR is opened to its technician (and stays on their reminders): Completed, with a tech. */
+function pastJobFsrOpensToTech(job) {
+  return Boolean(job?.isPastJob && job.status === 'COMPLETED' && job.assignedTechnician);
+}
+
+/** The technician gets the open-FSR reminders: job in progress, or a Completed past job. */
+function fsrTechReminderApplies(job) {
+  if (!job?.assignedTechnician) return false;
+  return job.status === 'IN_PROGRESS' || pastJobFsrOpensToTech(job);
+}
+
+function pastJobFsrOpenMessage(job) {
+  return `The FSR for past job "${job.title}" is open to you. Please fill it in and submit it.`;
+}
+
 module.exports = {
   FSR_TEMPLATE,
   FSR_STATUS,
@@ -133,4 +155,8 @@ module.exports = {
   nextLevitonLink,
   fsrIdentity,
   isStaleFsrSubmit,
+  techCanUnlockFsr,
+  pastJobFsrOpensToTech,
+  fsrTechReminderApplies,
+  pastJobFsrOpenMessage,
 };
