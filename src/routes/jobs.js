@@ -14,6 +14,7 @@ const LinkedJobService = require('../services/LinkedJobService');
 const { leadIdOf, releasesOnSignatureLink, linkedDeleteRefusal } = require('../utils/linkedJobs');
 const Customer = require('../models/Customer');
 const { internalJobsFilter, withCustomerJobsFilter } = require('../utils/internalCustomer');
+const { jobListSort, jobListSkip, scheduledDateRange } = require('../utils/jobListQuery');
 const TechTimeout = require('../models/TechTimeout');
 const { createNotification } = require('../services/NotificationService');
 const { getIO } = require('../socket');
@@ -1131,7 +1132,10 @@ router.use(authenticate);
 // ── GET /api/jobs ────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
-    const { status, assignedTechnician, jobType, internal, customer, page = 1, limit = 20 } = req.query;
+    const {
+      status, assignedTechnician, jobType, internal, customer, sort, offset, from, to,
+      page = 1, limit = 20,
+    } = req.query;
     let filter = {};
 
     if (req.user.role === ROLES.TECHNICIAN) {
@@ -1223,8 +1227,11 @@ router.get('/', async (req, res) => {
         : null;
       filter = withCustomerJobsFilter(filter, customerDoc);
     }
+    // Calendar: the month on screen.
+    Object.assign(filter, scheduledDateRange(from, to));
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    // Jobs page: sorted by scheduled date, next batch by offset. Others: newest created, by page.
+    const skip = jobListSkip({ page, limit, offset });
     const [jobs, total] = await Promise.all([
       Job.find(filter)
         .populate('assignedTechnician', 'name email')
@@ -1232,7 +1239,7 @@ router.get('/', async (req, res) => {
         .populate('createdBy', 'name email')
         .populate('customer', 'name phone email address firstPageRequired isInternal')
         .populate('parentJob', 'title scheduledDate status')
-        .sort({ createdAt: -1 })
+        .sort(jobListSort(sort))
         .skip(skip)
         .limit(parseInt(limit)),
       Job.countDocuments(filter),
