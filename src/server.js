@@ -2,7 +2,9 @@ require('./config/env');
 const express = require('express');
 const http = require('http');
 const cors = require('cors');
+const mongoose = require('mongoose');
 const connectDB = require('./config/db');
+const { ensureInternalCustomerWithRetry } = require('./services/InternalCustomerService');
 const { initSocket } = require('./socket');
 const notificationScheduler = require('./services/SchedulerService');
 const authRoutes = require('./routes/auth');
@@ -22,6 +24,12 @@ const server = http.createServer(app);
 
 // Connect to database
 connectDB();
+
+// Hosanna Electric's own customer, for internal jobs. Created on first start; read-only after.
+// Retries on its own if the database hiccups; never crashes the server.
+mongoose.connection.once('open', () => {
+  ensureInternalCustomerWithRetry();
+});
 
 initSocket(server);
 

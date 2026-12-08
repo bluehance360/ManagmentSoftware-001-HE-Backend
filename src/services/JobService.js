@@ -95,7 +95,7 @@ const POPULATE_FIELDS = [
   { path: 'statusHistory.changedBy', select: 'name email role' },
   { path: 'statusHistory.technician', select: 'name email' },
   { path: 'documents.uploadedBy', select: 'name email role' },
-  { path: 'customer', select: 'name phone email address firstPageRequired' },
+  { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
   {
     path: 'parentJob',
     select: 'title scheduledDate status assignedTechnician secondaryAssignedTechnician',

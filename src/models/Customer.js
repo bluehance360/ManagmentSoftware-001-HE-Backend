@@ -35,11 +35,18 @@ const customerSchema = new mongoose.Schema(
       enum: Object.values(FSR_TEMPLATE),
       default: FSR_TEMPLATE.STANDARD,
     },
+    /** Hosanna Electric itself, for jobs it does for its own business. Set only by the setup script. */
+    isInternal: {
+      type: Boolean,
+      default: false,
+    },
   },
   { timestamps: true }
 );
 
 // Text index for search / autocomplete
 customerSchema.index({ name: 1 });
+// At most one internal customer.
+customerSchema.index({ isInternal: 1 }, { unique: true, partialFilterExpression: { isInternal: true } });
 
 module.exports = mongoose.model('Customer', customerSchema);

@@ -11,6 +11,7 @@ const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES, JOB_STATUS } = require('../config/constants');
 const JobService = require('../services/JobService');
 const Customer = require('../models/Customer');
+const { internalJobsFilter } = require('../utils/internalCustomer');
 const TechTimeout = require('../models/TechTimeout');
 const { createNotification } = require('../services/NotificationService');
 const { getIO } = require('../socket');
@@ -740,7 +741,7 @@ const JOB_DETAIL_POPULATE = [
   { path: 'assignedTechnician', select: 'name email certificates' },
   { path: 'secondaryAssignedTechnician', select: 'name email certificates' },
   { path: 'createdBy', select: 'name email' },
-  { path: 'customer', select: 'name phone email address firstPageRequired' },
+  { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
   { path: 'statusHistory.changedBy', select: 'name email role' },
   { path: 'statusHistory.technician', select: 'name email' },
   { path: 'documents.uploadedBy', select: 'name email role' },
@@ -1127,7 +1128,7 @@ router.use(authenticate);
 // ── GET /api/jobs ────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
-    const { status, assignedTechnician, jobType, page = 1, limit = 20 } = req.query;
+    const { status, assignedTechnician, jobType, internal, page = 1, limit = 20 } = req.query;
     const filter = {};
 
     if (req.user.role === ROLES.TECHNICIAN) {
@@ -1206,6 +1207,12 @@ router.get('/', async (req, res) => {
     if (jobType) {
       filter.jobType = normalizeJobType(jobType);
     }
+    // Internal jobs (Hosanna Electric's own customer) vs customer jobs. A top-level key,
+    // so it ANDs with the technician $or above.
+    if (internal === 'true' || internal === 'false') {
+      const internalIds = await Customer.find({ isInternal: true }).distinct('_id');
+      Object.assign(filter, internalJobsFilter(internal, internalIds));
+    }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const [jobs, total] = await Promise.all([
@@ -1213,7 +1220,7 @@ router.get('/', async (req, res) => {
         .populate('assignedTechnician', 'name email')
         .populate('secondaryAssignedTechnician', 'name email')
         .populate('createdBy', 'name email')
-        .populate('customer', 'name phone email address firstPageRequired')
+        .populate('customer', 'name phone email address firstPageRequired isInternal')
         .populate('parentJob', 'title scheduledDate status')
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -2866,7 +2873,7 @@ router.post(
         { path: 'assignedTechnician', select: 'name email' },
         { path: 'secondaryAssignedTechnician', select: 'name email' },
         { path: 'createdBy', select: 'name email' },
-        { path: 'customer', select: 'name phone email address firstPageRequired' },
+        { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
         { path: 'parentJob', select: 'title scheduledDate status' },
       ]);
       const parentFsrDoc = await getFsrDocumentByJobId(parent._id);
@@ -3006,7 +3013,7 @@ router.patch(
       await workflowJob.populate([
         { path: 'assignedTechnician', select: 'name email' },
         { path: 'secondaryAssignedTechnician', select: 'name email' },
-        { path: 'customer', select: 'name phone email address firstPageRequired' },
+        { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
       ]);
 
       const nextOur = workflowJob.returnWorkflow?.ourIssue?.techRequestedAdminContact;

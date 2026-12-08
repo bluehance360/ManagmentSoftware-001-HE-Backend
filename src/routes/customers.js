@@ -2,6 +2,7 @@ const express = require('express');
 const { body, param, validationResult } = require('express-validator');
 const Customer = require('../models/Customer');
 const Job = require('../models/Job');
+const { customerJobsQuery } = require('../utils/internalCustomer');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES } = require('../config/constants');
 const { isFsrTemplate, FSR_TEMPLATE } = require('../services/fsrRules');
@@ -30,7 +31,7 @@ router.get(
     try {
       const customers = await Customer.find()
         .sort({ name: 1 })
-        .select('name phone email address firstPageRequired fsrTemplate');
+        .select('name phone email address firstPageRequired fsrTemplate isInternal');
       res.json({ success: true, data: customers });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
@@ -49,13 +50,8 @@ router.get(
         return res.status(404).json({ success: false, error: 'Customer not found' });
       }
 
-      // Find jobs linked to this customer (via customer ref OR legacy customerName)
-      const jobs = await Job.find({
-        $or: [
-          { customer: customer._id },
-          { customerName: customer.name, customer: { $exists: false } },
-        ],
-      })
+      // Jobs linked to this customer (plus legacy customerName matches, except for the internal customer)
+      const jobs = await Job.find(customerJobsQuery(customer))
         .populate('assignedTechnician', 'name email')
         .populate('createdBy', 'name email')
         .sort({ createdAt: -1 })
@@ -199,6 +195,13 @@ router.delete(
       const customer = await Customer.findById(req.params.id);
       if (!customer) {
         return res.status(404).json({ success: false, error: 'Customer not found' });
+      }
+
+      if (customer.isInternal) {
+        return res.status(400).json({
+          success: false,
+          error: "The internal Hosanna Electric customer can't be deleted.",
+        });
       }
 
       // Check if customer has linked jobs
