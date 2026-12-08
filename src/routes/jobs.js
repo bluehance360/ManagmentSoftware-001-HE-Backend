@@ -27,16 +27,18 @@ const {
 const {
   FSR_TEMPLATE,
   FSR_STATUS,
-  FSR_TEMPLATE_SOURCE,
   normalizeLevitonExternalLink,
   attachFsrSummariesToJobs,
-  createFsrDocumentForJob,
+  syncFsrForJob,
+  syncFsrForJobs,
+  findJobsForJobType,
+  previewFsrForJobType,
+  deleteFsrDocumentArtifacts,
   getFsrDocumentByJobId,
-  syncUnsubmittedFsrDocumentForJob,
   buildJobSnapshot,
   formatFsrDocument,
-  resolveFsrTemplateForJobType,
 } = require('../services/FsrService');
+const { isStaleFsrSubmit } = require('../services/fsrRules');
 const {
   FSR_SIGNATURE_REQUEST_STATUS,
   getSignatureRequestDefinition,
@@ -1321,7 +1323,7 @@ router.post(
 
       const defaults = await getProgrammingRequirementDefaults();
       const isProgramming = Boolean(req.body.isProgramming);
-      await ensureJobTypeSaved(normalizedName, {
+      const saved = await ensureJobTypeSaved(normalizedName, {
         certificationRequired: Boolean(req.body.certificationRequired),
         isProgramming,
         documentRequirements: sanitizeDocumentRequirements(req.body.documentRequirements),
@@ -1331,10 +1333,67 @@ router.post(
           )
           : sanitizeProgrammingRequirements(req.body.programmingDocumentRequirements),
       });
+      // Jobs may already use this name (job type text is free-form): a new programming
+      // type gives them their FSR, as turning programming on does in PATCH. A retry of a
+      // failed re-check finds the type already saved and runs the re-check again.
+      if (isProgramming && saved?.isProgramming) {
+        try {
+          const jobs = await findJobsForJobType(saved.normalizedName);
+          if (jobs.length) await syncFsrForJobs(jobs);
+        } catch (syncError) {
+          console.error('FSR re-check after job type create failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Saved, but updating FSRs failed. Save again to retry.',
+          });
+        }
+      }
       const jobTypes = await listJobTypesWithUsage();
       const created = jobTypes.find((item) => item.name.toLowerCase() === normalizedName.toLowerCase());
 
       res.status(201).json({ success: true, data: { jobType: created, jobTypes } });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── POST /api/jobs/job-types/:id/fsr-preview (ADMIN, OFFICE_MANAGER) ─
+router.post(
+  '/job-types/:id/fsr-preview',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('id').isMongoId().withMessage('Invalid job type ID'),
+    body().custom((value) => {
+      const hasFlag = value && value.isProgramming !== undefined;
+      const hasRemove = value && value.remove !== undefined;
+      if (hasFlag === hasRemove) {
+        throw new Error('Send exactly one of isProgramming or remove');
+      }
+      if (hasFlag && typeof value.isProgramming !== 'boolean') {
+        throw new Error('isProgramming must be true or false');
+      }
+      if (hasRemove && value.remove !== true) {
+        throw new Error('remove must be true');
+      }
+      return true;
+    }),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    try {
+      const options = req.body.remove === true
+        ? { remove: true }
+        : { isProgramming: req.body.isProgramming };
+      const summary = await previewFsrForJobType(req.params.id, options);
+      if (!summary) {
+        return res.status(404).json({ success: false, error: 'Job type not found' });
+      }
+      res.json({ success: true, data: { summary } });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }
@@ -1391,6 +1450,17 @@ router.patch(
       }
 
       await JobType.findByIdAndUpdate(req.params.id, { $set });
+      if ($set.isProgramming !== undefined) {
+        try {
+          await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+        } catch (syncError) {
+          console.error('FSR re-check after job type update failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Saved, but updating FSRs failed. Save again to retry.',
+          });
+        }
+      }
       const jobTypes = await listJobTypesWithUsage();
       const updated = jobTypes.find((t) => t._id.toString() === req.params.id);
 
@@ -1425,6 +1495,17 @@ router.delete(
         },
       });
       await JobType.findByIdAndDelete(req.params.id);
+      if (usageCount > 0) {
+        try {
+          await syncFsrForJobs(await findJobsForJobType(type.normalizedName));
+        } catch (syncError) {
+          console.error('FSR re-check after job type delete failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Job type removed, but updating FSRs failed.',
+          });
+        }
+      }
 
       const jobTypes = await listJobTypesWithUsage();
       res.json({
@@ -1570,7 +1651,7 @@ router.post(
       await ensureJobTypeSaved(req.body.jobType);
 
       const job = await JobService.createJob(req.body, req.user._id);
-      await createFsrDocumentForJob(job, {
+      await syncFsrForJob(job, {
         levitonExternalLink: req.body.levitonExternalFsrLink,
       });
       await attachFsrSummariesToJobs([job]);
@@ -1968,101 +2049,6 @@ router.patch(
   }
 );
 
-// ── PATCH /api/jobs/:id/fsr/template ────────────────────────────────
-router.patch(
-  '/:id/fsr/template',
-  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
-  [
-    body('templateKey')
-      .isString()
-      .custom((value) => Object.values(FSR_TEMPLATE).includes(value))
-      .withMessage('templateKey must be a valid FSR template'),
-    body('levitonExternalLink').optional().isString().withMessage('levitonExternalLink must be a string'),
-  ],
-  async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ success: false, errors: errors.array() });
-    }
-
-    try {
-      const job = await Job.findById(req.params.id)
-        .select(
-          '_id title address customer customerName companyName jobType programmingSubtype assignedTechnician secondaryAssignedTechnician status parentJob jobVisitKind'
-        )
-        .populate('customer', 'name address')
-        .populate('assignedTechnician', 'name email')
-        .populate('secondaryAssignedTechnician', 'name email')
-        .populate('parentJob', 'assignedTechnician secondaryAssignedTechnician');
-      if (!job) return res.status(404).json({ success: false, error: 'Job not found' });
-
-      const fsrDoc = await getFsrDocumentByJobId(job._id);
-      if (!fsrDoc) {
-        return res.status(404).json({ success: false, error: 'No FSR document is attached to this job' });
-      }
-      if (fsrDoc.status === FSR_STATUS.SUBMITTED) {
-        return res.status(400).json({ success: false, error: 'Submitted FSRs are read-only' });
-      }
-
-      const nextTemplateKey = req.body.templateKey;
-      if (fsrDoc.templateKey === nextTemplateKey) {
-        return res.json({
-          success: true,
-          data: await buildFsrResponseData(job, fsrDoc),
-          meta: { changed: false },
-        });
-      }
-
-      const previousTemplateLabel = formatFsrDocument(fsrDoc).templateLabel;
-      const defaultTemplateKey = resolveFsrTemplateForJobType(job.jobType, {
-        programmingSubtype: job.programmingSubtype,
-      });
-
-      fsrDoc.templateKey = nextTemplateKey;
-      fsrDoc.templateSource =
-        nextTemplateKey === defaultTemplateKey
-          ? FSR_TEMPLATE_SOURCE.AUTO
-          : FSR_TEMPLATE_SOURCE.MANUAL_OVERRIDE;
-      fsrDoc.status = FSR_STATUS.NOT_STARTED;
-      fsrDoc.jobSnapshot = undefined;
-      fsrDoc.submissionData = undefined;
-      fsrDoc.draftSignatures = {};
-      fsrDoc.assets = [];
-      fsrDoc.submittedBy = null;
-      fsrDoc.submittedAt = null;
-      fsrDoc.levitonExternalLink =
-        nextTemplateKey === FSR_TEMPLATE.LEVITON_EXTERNAL
-          ? normalizeLevitonExternalLink(req.body.levitonExternalLink)
-          : '';
-
-      await fsrDoc.save();
-      await cancelPendingSignatureRequestsForFsr(
-        fsrDoc._id,
-        FSR_SIGNATURE_REQUEST_STATUS.CANCELLED
-      );
-
-      createNotification({
-        type: 'JOB_FSR_TEMPLATE_CHANGED',
-        message: `${actorWithRole(req.user)} changed the FSR for job "${job.title}" from ${previousTemplateLabel} to ${formatFsrDocument(fsrDoc).templateLabel}.`,
-        jobId: job._id,
-        recipientIds: getVisibleFsrTechnicianRecipientIds(job, fsrDoc),
-        recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
-        excludeUserId: req.user._id,
-      });
-
-      broadcastJobUpdate();
-      return res.json({
-        success: true,
-        data: await buildFsrResponseData(job, fsrDoc),
-        meta: { changed: true },
-      });
-    } catch (error) {
-      const status = error.status || 500;
-      return res.status(status).json({ success: false, error: error.message });
-    }
-  }
-);
-
 // ── POST /api/jobs/:id/fsr/assets/presign ───────────────────────────
 router.post(
   '/:id/fsr/assets/presign',
@@ -2163,7 +2149,11 @@ router.post(
 // ── POST /api/jobs/:id/fsr/submit ───────────────────────────────────
 router.post(
   '/:id/fsr/submit',
-  [body('submissionData').optional().isObject().withMessage('submissionData must be an object')],
+  [
+    body('submissionData').optional().isObject().withMessage('submissionData must be an object'),
+    body('templateKey').optional({ values: 'null' }).isString().withMessage('templateKey must be a string'),
+    body('fsrIdentity').optional({ values: 'null' }).isString().withMessage('fsrIdentity must be a string'),
+  ],
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -2196,6 +2186,18 @@ router.post(
       }
       if (fsrDoc.status === FSR_STATUS.SUBMITTED) {
         return res.status(400).json({ success: false, error: 'This FSR has already been submitted' });
+      }
+      // The form was filled in for an FSR the office has since reset (new form or same form).
+      if (
+        isStaleFsrSubmit(fsrDoc, {
+          templateKey: req.body.templateKey,
+          fsrIdentity: req.body.fsrIdentity,
+        })
+      ) {
+        return res.status(409).json({
+          success: false,
+          error: 'This FSR was changed by the office. Refresh and try again.',
+        });
       }
       // The external link is only required when the Leviton FSR is completed via the link option.
       if (
@@ -2868,7 +2870,7 @@ router.post(
         { path: 'parentJob', select: 'title scheduledDate status' },
       ]);
       const parentFsrDoc = await getFsrDocumentByJobId(parent._id);
-      await createFsrDocumentForJob(child, {
+      await syncFsrForJob(child, {
         levitonExternalLink: parentFsrDoc?.levitonExternalLink || '',
       });
       await attachFsrSummariesToJobs([child]);
@@ -3993,7 +3995,6 @@ router.delete(
       const fsrDoc = await getFsrDocumentByJobId(req.params.id);
 
       const s3Keys = [
-        ...(fsrDoc?.assets || []).filter((a) => a?.key).map((a) => a.key),
         ...(job.documents || []).filter((d) => d?.key).map((d) => d.key),
         ...(job.assignmentDocumentRequirements || [])
           .filter((r) => r?.document?.key)
@@ -4008,6 +4009,7 @@ router.delete(
       if (fsrDoc) {
         await fsrDoc.deleteOne();
       }
+      await deleteFsrDocumentArtifacts({ _id: fsrDoc?._id, job: job._id });
       await deleteReceiptsForJob(job._id).catch((err) =>
         console.error('Failed to delete receipts for deleted job:', err.message)
       );
@@ -4136,7 +4138,7 @@ router.put(
       if (result.error) {
         return res.status(result.status).json({ success: false, error: result.error });
       }
-      await syncUnsubmittedFsrDocumentForJob(result.data, {
+      await syncFsrForJob(result.data, {
         levitonExternalLink: levitonExternalFsrLink,
       });
       await attachFsrSummariesToJobs([result.data]);

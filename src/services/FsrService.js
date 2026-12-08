@@ -1,19 +1,25 @@
+const mongoose = require('mongoose');
+const Customer = require('../models/Customer');
 const FsrDocument = require('../models/FsrDocument');
 const FsrSignatureRequest = require('../models/FsrSignatureRequest');
+const Job = require('../models/Job');
+const JobType = require('../models/JobType');
+const { getIO } = require('../socket');
+const { deleteFsrFolder } = require('./S3Service');
 const { toLocalDateOnly } = require('../utils/dateOnly');
-
-const FSR_TEMPLATE = {
-  STANDARD: 'STANDARD',
-  WATTSTOPPER: 'WATTSTOPPER',
-  LEVITON_EXTERNAL: 'LEVITON_EXTERNAL',
-  KORE: 'KORE',
-};
-
-const FSR_STATUS = {
-  NOT_STARTED: 'NOT_STARTED',
-  IN_PROGRESS: 'IN_PROGRESS',
-  SUBMITTED: 'SUBMITTED',
-};
+const {
+  FSR_TEMPLATE,
+  FSR_STATUS,
+  FSR_ACTION,
+  normalizeJobTypeKey,
+  normalizeLevitonExternalLink,
+  desiredFsrTemplateForJob,
+  planFsrChange,
+  withCustomerTemplate,
+  withJobTypeProgramming,
+  summarizePlans,
+  nextLevitonLink,
+} = require('./fsrRules');
 
 const FSR_TEMPLATE_SOURCE = {
   AUTO: 'AUTO',
@@ -27,29 +33,7 @@ const FSR_TEMPLATE_LABELS = {
   [FSR_TEMPLATE.KORE]: 'Kore FSR',
 };
 
-function normalizeJobType(value) {
-  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').toLowerCase() : '';
-}
-
-function hasProgrammingSubtype(value) {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function resolveFsrTemplateForJobType(jobType, opts = {}) {
-  const normalized = normalizeJobType(jobType);
-  if (normalized === 'wattstopper') return FSR_TEMPLATE.WATTSTOPPER;
-  if (normalized === 'leviton') return FSR_TEMPLATE.LEVITON_EXTERNAL;
-  if (normalized === 'kore') return FSR_TEMPLATE.KORE;
-  return opts.isProgramming || hasProgrammingSubtype(opts.programmingSubtype)
-    ? FSR_TEMPLATE.STANDARD
-    : null;
-}
-
-function normalizeLevitonExternalLink(value) {
-  const normalized = typeof value === 'string' ? value.trim() : '';
-  if (!normalized) return '';
-  return /^[a-z][a-z\d+\-.]*:/i.test(normalized) ? normalized : `https://${normalized}`;
-}
+const JOB_RULE_FIELDS = '_id title jobType customer status';
 
 function buildFsrSummary(doc) {
   if (!doc) return null;
@@ -100,85 +84,272 @@ async function attachFsrSummariesToJobs(jobs) {
   return jobs;
 }
 
-async function createFsrDocumentForJob(jobDoc, opts = {}) {
-  if (!jobDoc?._id) return null;
-  const templateKey = resolveFsrTemplateForJobType(jobDoc.jobType, {
-    isProgramming: opts.isProgramming,
-    programmingSubtype: jobDoc.programmingSubtype,
-  });
-  if (!templateKey) return null;
-  const levitonExternalLink =
-    templateKey === FSR_TEMPLATE.LEVITON_EXTERNAL
-      ? normalizeLevitonExternalLink(opts.levitonExternalLink)
-      : '';
+async function getFsrDocumentByJobId(jobId) {
+  return FsrDocument.findOne({ job: jobId });
+}
 
+// ── FSR lifecycle: the customer-based rule (spec §6) and remove/reset (spec §8) ──
+
+// No-op without a socket server (e.g. the cleanup script).
+function emitSocketEvent(event, payload) {
+  const io = getIO();
+  if (!io) return;
+  if (payload === undefined) io.emit(event);
+  else io.emit(event, payload);
+}
+
+async function loadFsrRuleContext() {
+  const [jobTypes, customers] = await Promise.all([
+    JobType.find({}).select('normalizedName isProgramming').lean(),
+    Customer.find({}).select('fsrTemplate').lean(),
+  ]);
+  const programmingByTypeKey = new Map();
+  for (const type of jobTypes) {
+    const key = normalizeJobTypeKey(type.normalizedName);
+    if (key) programmingByTypeKey.set(key, Boolean(type.isProgramming));
+  }
+  const fsrTemplateByCustomerId = new Map(
+    customers.map((customer) => [String(customer._id), customer.fsrTemplate])
+  );
+  return { programmingByTypeKey, fsrTemplateByCustomerId };
+}
+
+async function findJobsForCustomer(customerId) {
+  return Job.find({ customer: customerId }).select(JOB_RULE_FIELDS).lean();
+}
+
+// Same matching as the job-type usage count in jobs.js (DELETE /job-types/:id).
+async function findJobsForJobType(normalizedName) {
+  return Job.find({
+    $expr: { $eq: [{ $toLower: '$jobType' }, normalizedName] },
+  })
+    .select(JOB_RULE_FIELDS)
+    .lean();
+}
+
+// fsrDoc entries are full Mongoose documents, so reset can save them.
+async function planFsrForJobs(jobs, ctx) {
+  const list = (Array.isArray(jobs) ? jobs : []).filter((job) => job && job._id);
+  if (!list.length) return [];
+  const docs = await FsrDocument.find({ job: { $in: list.map((job) => job._id) } });
+  const docByJobId = new Map(docs.map((doc) => [String(doc.job), doc]));
+  return list.map((job) => {
+    const fsrDoc = docByJobId.get(String(job._id)) || null;
+    const plan = planFsrChange(fsrDoc, desiredFsrTemplateForJob(job, ctx));
+    return { job, fsrDoc, plan };
+  });
+}
+
+// A doc read as not submitted is only written while it is still not submitted: a tech
+// may submit between the read and the write, and that submission must survive.
+// A caller that read a SUBMITTED doc (the manager reset on FSR Docs) gets no extra filter.
+function notSubmittedSinceReadFilter(fsrDoc) {
+  return fsrDoc.status === FSR_STATUS.SUBMITTED ? null : { status: { $ne: FSR_STATUS.SUBMITTED } };
+}
+
+function isStaleWriteError(error) {
+  return (
+    error instanceof mongoose.Error.DocumentNotFoundError ||
+    error instanceof mongoose.Error.VersionError
+  );
+}
+
+// Returns false when the stored doc no longer matches (submitted or deleted meanwhile).
+async function saveUnlessChangedSinceRead(fsrDoc, filter) {
+  fsrDoc.$where = filter;
+  try {
+    await fsrDoc.save();
+    return true;
+  } catch (error) {
+    if (isStaleWriteError(error)) return false;
+    throw error;
+  } finally {
+    fsrDoc.$where = null;
+  }
+}
+
+// Deletes the FSR's signature-request records and every S3 file under jobs/<jobId>/fsr/.
+// Call it after the database change: S3 failures are logged, never thrown.
+async function deleteFsrDocumentArtifacts({ _id, job } = {}) {
+  if (_id) {
+    await FsrSignatureRequest.deleteMany({ fsrDocument: _id });
+  }
+  if (!job) return;
+  try {
+    await deleteFsrFolder(job);
+  } catch (error) {
+    console.error(`[FSR] failed to delete S3 files for job ${job}:`, error.message);
+  }
+}
+
+async function createFsrDocument(job, templateKey, { levitonExternalLink } = {}) {
   return FsrDocument.findOneAndUpdate(
-    { job: jobDoc._id },
+    { job: job._id },
     {
       $setOnInsert: {
-        job: jobDoc._id,
+        job: job._id,
         templateKey,
         templateSource: FSR_TEMPLATE_SOURCE.AUTO,
         status: FSR_STATUS.NOT_STARTED,
         technicianVisible: false,
-        levitonExternalLink,
+        levitonExternalLink: nextLevitonLink({
+          currentLink: '',
+          templateKey,
+          providedLink: levitonExternalLink,
+        }),
       },
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   );
 }
 
-async function getFsrDocumentByJobId(jobId) {
-  return FsrDocument.findOne({ job: jobId });
+// fsrDoc must be a Mongoose document. Returns the saved doc, or null when the stored
+// FSR was submitted (or deleted) after fsrDoc was read; nothing is changed then.
+async function resetFsrDocument(fsrDoc, templateKey, { levitonExternalLink } = {}) {
+  const filter = notSubmittedSinceReadFilter(fsrDoc);
+  fsrDoc.levitonExternalLink = nextLevitonLink({
+    currentLink: fsrDoc.levitonExternalLink,
+    templateKey,
+    providedLink: levitonExternalLink,
+  });
+  fsrDoc.templateKey = templateKey;
+  fsrDoc.templateSource = FSR_TEMPLATE_SOURCE.AUTO;
+  fsrDoc.status = FSR_STATUS.NOT_STARTED;
+  fsrDoc.submissionData = undefined;
+  fsrDoc.draftSignatures = {};
+  fsrDoc.jobSnapshot = undefined;
+  fsrDoc.assets = [];
+  fsrDoc.submittedBy = null;
+  fsrDoc.submittedAt = null;
+  fsrDoc.seenBy = [];
+  fsrDoc.resetAt = new Date();
+  // technicianVisible / technicianVisibleAt are kept as they are.
+
+  if (!(await saveUnlessChangedSinceRead(fsrDoc, filter))) return null;
+  await deleteFsrDocumentArtifacts({ _id: fsrDoc._id, job: fsrDoc.job });
+  emitSocketEvent('fsr:changed', { jobId: String(fsrDoc.job), change: 'reset', templateKey });
+  return fsrDoc;
 }
 
-async function syncUnsubmittedFsrDocumentForJob(jobDoc, opts = {}) {
-  if (!jobDoc?._id) return null;
-  const doc = await FsrDocument.findOne({ job: jobDoc._id });
-  const defaultTemplateKey = resolveFsrTemplateForJobType(jobDoc.jobType, {
-    isProgramming: opts.isProgramming,
-    programmingSubtype: jobDoc.programmingSubtype,
+// Returns false when the stored FSR was submitted (or already deleted) after fsrDoc was read.
+async function removeFsrDocument(fsrDoc) {
+  const { deletedCount } = await FsrDocument.deleteOne({
+    _id: fsrDoc._id,
+    ...notSubmittedSinceReadFilter(fsrDoc),
   });
+  if (!deletedCount) return false;
+  await deleteFsrDocumentArtifacts({ _id: fsrDoc._id, job: fsrDoc.job });
+  emitSocketEvent('fsr:changed', { jobId: String(fsrDoc.job), change: 'removed' });
+  return true;
+}
 
-  if (!doc) {
-    return defaultTemplateKey ? createFsrDocumentForJob(jobDoc, opts) : null;
+// Only create, reset and remove write anything. SUBMITTED docs never reach this point
+// with one of those actions (the planner returns none / keep_submitted for them).
+// Returns { changed, fsrDoc } with the job's FSR afterwards.
+async function applyFsrPlan({ job, fsrDoc, plan }, { levitonExternalLink } = {}) {
+  let changed = false;
+  let result = fsrDoc;
+  if (plan.action === FSR_ACTION.CREATE) {
+    result = await createFsrDocument(job, plan.toTemplate, { levitonExternalLink });
+    changed = true;
+  } else if (plan.action === FSR_ACTION.RESET) {
+    result = await resetFsrDocument(fsrDoc, plan.toTemplate, { levitonExternalLink });
+    changed = Boolean(result);
+  } else if (plan.action === FSR_ACTION.REMOVE) {
+    changed = await removeFsrDocument(fsrDoc);
+    result = null;
+  } else {
+    return { changed, fsrDoc };
   }
-  if (doc.status === FSR_STATUS.SUBMITTED) return doc;
+  if (!changed) {
+    console.warn(`[FSR] skipped ${plan.action} for job ${job._id}: the FSR changed meanwhile`);
+    result = await FsrDocument.findOne({ job: job._id });
+  }
+  return { changed, fsrDoc: result };
+}
 
-  const nextTemplateKey =
-    doc.templateSource === FSR_TEMPLATE_SOURCE.MANUAL_OVERRIDE ? doc.templateKey : defaultTemplateKey;
-  const templateChanged = doc.templateKey !== nextTemplateKey;
-  if (!nextTemplateKey) {
-    await FsrSignatureRequest.updateMany(
-      { fsrDocument: doc._id, status: 'PENDING' },
-      { $set: { status: 'CANCELLED' } }
-    );
-    await doc.deleteOne();
-    return null;
-  }
-  doc.templateKey = nextTemplateKey;
-  doc.status = FSR_STATUS.NOT_STARTED;
-  doc.submissionData = undefined;
-  doc.draftSignatures = {};
-  doc.jobSnapshot = undefined;
-  doc.assets = [];
-  doc.submittedBy = null;
-  doc.submittedAt = null;
-  doc.levitonExternalLink =
-    nextTemplateKey === FSR_TEMPLATE.LEVITON_EXTERNAL
-      ? normalizeLevitonExternalLink(
-          opts.levitonExternalLink !== undefined ? opts.levitonExternalLink : doc.levitonExternalLink
-        )
-      : '';
+// Plans every job against one rule context. Applies the plans unless dryRun (a dry run
+// writes nothing: no database writes, no S3 calls, no socket events).
+// Emits one jobs:updated when something changed. Never sends notifications.
+async function syncFsrForJobs(jobs, { dryRun = false, ctx } = {}) {
+  const ruleCtx = ctx || (await loadFsrRuleContext());
+  const entries = await planFsrForJobs(jobs, ruleCtx);
+  const summary = summarizePlans(
+    entries.map(({ job, plan }) => ({ action: plan.action, jobStatus: job.status }))
+  );
+  if (dryRun) return { entries, summary };
 
-  await doc.save();
-  if (templateChanged) {
-    await FsrSignatureRequest.updateMany(
-      { fsrDocument: doc._id, status: 'PENDING' },
-      { $set: { status: 'CANCELLED' } }
-    );
+  let changed = false;
+  try {
+    for (const entry of entries) {
+      const result = await applyFsrPlan(entry);
+      if (result.changed) changed = true;
+    }
+  } finally {
+    if (changed) emitSocketEvent('jobs:updated');
   }
-  return doc;
+  return { entries, summary };
+}
+
+// One job (create, return job, edit). Returns the job's FSR afterwards, or null.
+// Emits no jobs:updated: the calling route broadcasts its own.
+async function syncFsrForJob(job, { levitonExternalLink } = {}) {
+  if (!job?._id) return null;
+  const ctx = await loadFsrRuleContext();
+  const [entry] = await planFsrForJobs([job], ctx);
+  const { fsrDoc, plan } = entry;
+
+  // Same form as wanted: a job edit may still update the Leviton link of an open FSR.
+  if (
+    plan.action === FSR_ACTION.NONE &&
+    fsrDoc &&
+    fsrDoc.status !== FSR_STATUS.SUBMITTED &&
+    fsrDoc.templateKey === FSR_TEMPLATE.LEVITON_EXTERNAL &&
+    levitonExternalLink !== undefined
+  ) {
+    const link = nextLevitonLink({
+      currentLink: fsrDoc.levitonExternalLink,
+      templateKey: fsrDoc.templateKey,
+      providedLink: levitonExternalLink,
+    });
+    if (link !== (fsrDoc.levitonExternalLink || '')) {
+      fsrDoc.levitonExternalLink = link;
+      await fsrDoc.save();
+    }
+    return fsrDoc;
+  }
+
+  const { fsrDoc: result } = await applyFsrPlan(entry, { levitonExternalLink });
+  return result || null;
+}
+
+async function previewFsrForCustomer(customerId, fsrTemplate) {
+  const [jobs, ctx] = await Promise.all([findJobsForCustomer(customerId), loadFsrRuleContext()]);
+  const { summary } = await syncFsrForJobs(jobs, {
+    dryRun: true,
+    ctx: withCustomerTemplate(ctx, customerId, fsrTemplate),
+  });
+  return summary;
+}
+
+// opts: { isProgramming: boolean } or { remove: true } (job type deleted).
+// Returns null when the job type does not exist.
+async function previewFsrForJobType(jobTypeId, { isProgramming, remove = false } = {}) {
+  if (!remove && typeof isProgramming !== 'boolean') {
+    throw new TypeError('previewFsrForJobType needs { isProgramming: boolean } or { remove: true }');
+  }
+  const type = await JobType.findById(jobTypeId).select('normalizedName').lean();
+  if (!type) return null;
+  const [jobs, ctx] = await Promise.all([
+    findJobsForJobType(type.normalizedName),
+    loadFsrRuleContext(),
+  ]);
+  const typeKey = normalizeJobTypeKey(type.normalizedName);
+  const { summary } = await syncFsrForJobs(jobs, {
+    dryRun: true,
+    ctx: withJobTypeProgramming(ctx, typeKey, remove ? null : isProgramming),
+  });
+  return summary;
 }
 
 function extractJobAddress(job) {
@@ -222,13 +393,22 @@ module.exports = {
   FSR_STATUS,
   FSR_TEMPLATE_SOURCE,
   FSR_TEMPLATE_LABELS,
-  resolveFsrTemplateForJobType,
   normalizeLevitonExternalLink,
   buildFsrSummary,
   attachFsrSummariesToJobs,
-  createFsrDocumentForJob,
   getFsrDocumentByJobId,
-  syncUnsubmittedFsrDocumentForJob,
   buildJobSnapshot,
   formatFsrDocument,
+  loadFsrRuleContext,
+  findJobsForCustomer,
+  findJobsForJobType,
+  planFsrForJobs,
+  syncFsrForJobs,
+  syncFsrForJob,
+  createFsrDocument,
+  resetFsrDocument,
+  removeFsrDocument,
+  deleteFsrDocumentArtifacts,
+  previewFsrForCustomer,
+  previewFsrForJobType,
 };

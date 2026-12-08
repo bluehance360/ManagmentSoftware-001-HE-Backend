@@ -1,9 +1,16 @@
 const express = require('express');
 const FsrDocument = require('../models/FsrDocument');
-const FsrSignatureRequest = require('../models/FsrSignatureRequest');
+const Job = require('../models/Job');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES } = require('../config/constants');
-const { formatFsrDocument, FSR_STATUS } = require('../services/FsrService');
+const {
+  formatFsrDocument,
+  FSR_STATUS,
+  loadFsrRuleContext,
+  resetFsrDocument,
+  removeFsrDocument,
+} = require('../services/FsrService');
+const { desiredFsrTemplateForJob } = require('../services/fsrRules');
 const { getIO } = require('../socket');
 
 const router = express.Router();
@@ -85,7 +92,9 @@ router.get(
 );
 
 // ── DELETE /api/fsr-docs/:id ────────────────────────────────────────
-// Resets the FSR to an empty NOT_STARTED state so the attached job must fill it again.
+// Clears the FSR (submitted ones too) following the customer rule: reset to an empty
+// NOT_STARTED FSR on the form the job should have now, or removed when the job should
+// have none. A doc whose job no longer exists is reset on its current form.
 router.delete(
   '/:id',
   authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
@@ -96,25 +105,29 @@ router.delete(
         return res.status(404).json({ success: false, error: 'FSR document not found' });
       }
 
-      await FsrSignatureRequest.updateMany(
-        { fsrDocument: doc._id, status: 'PENDING' },
-        { $set: { status: 'CANCELLED' } }
-      );
+      const job = await Job.findById(doc.job).select('_id jobType customer status').lean();
+      const desiredTemplate = job
+        ? desiredFsrTemplateForJob(job, await loadFsrRuleContext())
+        : doc.templateKey;
 
-      doc.status = FSR_STATUS.NOT_STARTED;
-      doc.submissionData = undefined;
-      doc.draftSignatures = {};
-      doc.assets = [];
-      doc.jobSnapshot = undefined;
-      doc.submittedBy = null;
-      doc.submittedAt = null;
-      doc.seenBy = [];
-      await doc.save();
+      const removed = !desiredTemplate;
+      const done = removed
+        ? await removeFsrDocument(doc)
+        : Boolean(await resetFsrDocument(doc, desiredTemplate));
+      if (!done) {
+        return res.status(409).json({
+          success: false,
+          error: 'This FSR was just submitted. Refresh and try again.',
+        });
+      }
 
       const io = getIO();
       if (io) io.emit('jobs:updated');
 
-      return res.json({ success: true, data: { _id: String(doc._id) } });
+      return res.json({
+        success: true,
+        data: { _id: String(doc._id), ...(removed ? { removed: true } : {}) },
+      });
     } catch (error) {
       return res.status(500).json({ success: false, error: error.message });
     }

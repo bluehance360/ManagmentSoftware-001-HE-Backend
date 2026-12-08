@@ -1,9 +1,22 @@
 const express = require('express');
-const { body, validationResult } = require('express-validator');
+const { body, param, validationResult } = require('express-validator');
 const Customer = require('../models/Customer');
 const Job = require('../models/Job');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES } = require('../config/constants');
+const { isFsrTemplate, FSR_TEMPLATE } = require('../services/fsrRules');
+const {
+  findJobsForCustomer,
+  syncFsrForJobs,
+  previewFsrForCustomer,
+} = require('../services/FsrService');
+
+const fsrTemplateValidator = (value) => {
+  if (!isFsrTemplate(value)) {
+    throw new Error('Invalid fsrTemplate');
+  }
+  return true;
+};
 
 const router = express.Router();
 
@@ -17,7 +30,7 @@ router.get(
     try {
       const customers = await Customer.find()
         .sort({ name: 1 })
-        .select('name phone email address firstPageRequired');
+        .select('name phone email address firstPageRequired fsrTemplate');
       res.json({ success: true, data: customers });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
@@ -73,6 +86,7 @@ router.post(
     body('phone').optional().trim(),
     body('email').optional({ checkFalsy: true }).isEmail().withMessage('Invalid email').normalizeEmail(),
     body('address').optional().trim(),
+    body('fsrTemplate').optional().custom(fsrTemplateValidator),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -82,6 +96,7 @@ router.post(
 
     try {
       const customer = await Customer.create({
+        fsrTemplate: req.body.fsrTemplate || FSR_TEMPLATE.STANDARD,
         name: req.body.name,
         phone: req.body.phone || '',
         email: req.body.email || '',
@@ -105,6 +120,7 @@ router.put(
     body('email').optional({ checkFalsy: true }).isEmail().withMessage('Invalid email').normalizeEmail(),
     body('address').optional().trim(),
     body('firstPageRequired').optional().isBoolean().withMessage('firstPageRequired must be true or false'),
+    body('fsrTemplate').optional().custom(fsrTemplateValidator),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -113,9 +129,14 @@ router.put(
     }
 
     try {
+      const update = {};
+      for (const key of ['name', 'phone', 'email', 'address', 'firstPageRequired', 'fsrTemplate']) {
+        if (req.body[key] !== undefined) update[key] = req.body[key];
+      }
+
       const customer = await Customer.findByIdAndUpdate(
         req.params.id,
-        req.body,
+        update,
         { new: true, runValidators: true }
       );
 
@@ -123,7 +144,46 @@ router.put(
         return res.status(404).json({ success: false, error: 'Customer not found' });
       }
 
+      if (req.body.fsrTemplate !== undefined) {
+        try {
+          await syncFsrForJobs(await findJobsForCustomer(customer._id));
+        } catch (syncError) {
+          console.error('FSR re-check after customer update failed:', syncError);
+          return res.status(500).json({
+            success: false,
+            error: 'Saved, but updating FSRs failed. Save again to retry.',
+          });
+        }
+      }
+
       res.json({ success: true, data: customer });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── POST /api/customers/:id/fsr-template/preview ─ counts only ──────
+router.post(
+  '/:id/fsr-template/preview',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('id').isMongoId().withMessage('Invalid customer ID'),
+    body('fsrTemplate').custom(fsrTemplateValidator),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    try {
+      const exists = await Customer.exists({ _id: req.params.id });
+      if (!exists) {
+        return res.status(404).json({ success: false, error: 'Customer not found' });
+      }
+      const summary = await previewFsrForCustomer(req.params.id, req.body.fsrTemplate);
+      res.json({ success: true, data: { summary } });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }

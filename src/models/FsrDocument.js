@@ -124,6 +124,11 @@ const fsrDocumentSchema = new mongoose.Schema(
       type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
       default: [],
     },
+    /** Set each time the FSR is reset; lets an open form notice it was reset. */
+    resetAt: {
+      type: Date,
+      default: null,
+    },
   },
   { timestamps: true }
 );
