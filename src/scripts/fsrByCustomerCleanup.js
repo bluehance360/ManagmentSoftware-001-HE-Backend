@@ -1,16 +1,21 @@
 /**
- * One-time FSR-by-customer cleanup (spec §12). DEVELOPMENT DATABASE ONLY.
+ * One-time FSR-by-customer cleanup (spec §12). Development by default.
  *
  *   Dry run (default, writes nothing):     pnpm fsr:cleanup
  *   Apply (only after the owner approves): pnpm fsr:cleanup --apply
+ *   Production (owner lifted the dev-only rule on 2026-12-08 for the release):
+ *     add --confirm-production=hosannaElectric to either command. On production
+ *     --apply needs S3 deletes ON, so reset FSRs lose their server data as approved.
  *
  *   A. Customers get their FSR form: 3 mapped ids, everyone else STANDARD.
  *   B. Job types get their programming flag; the unused "kore" type is deleted.
  *   C. The customer-based FSR rule runs on every job, completed ones included.
  *   D. Orphan FSR files in S3 (job gone, or job without an FSR) are listed and,
  *      with --apply, deleted (on dev the S3_DELETE_DISABLED guard skips them).
+ *      Only the 8 owner-approved keys are ever deleted; any other orphan is listed
+ *      and left alone (dev testing writes to the same bucket).
  *
- * Refuses to run against production (hosannaElectric). Sends no notifications,
+ * Refuses production (hosannaElectric) without the confirm argument. Sends no notifications,
  * push messages or emails. The dry run computes the post-cleanup result in memory.
  *
  * The summary line ends with a verdict: MATCHES EXPECTED, DIFFERS FROM EXPECTED,
@@ -28,11 +33,12 @@ mongoose.set('autoCreate', false);
 const connectDB = require('../config/db');
 const Customer = require('../models/Customer');
 const FsrDocument = require('../models/FsrDocument');
+const FsrSignatureRequest = require('../models/FsrSignatureRequest');
 const Job = require('../models/Job');
 const JobType = require('../models/JobType');
 const JobTypeSettings = require('../models/JobTypeSettings');
 const { loadFsrRuleContext, syncFsrForJobs } = require('../services/FsrService');
-const { listObjectKeys, deleteObject } = require('../services/S3Service');
+const { listObjectKeys, deleteObject, fsrFolderPrefix } = require('../services/S3Service');
 const {
   FSR_TEMPLATE,
   FSR_ACTION,
@@ -53,11 +59,14 @@ const ACTION_ORDER = [
 ];
 
 function parseArgs(argv) {
-  const unknown = argv.filter((arg) => arg !== '--apply');
+  const known = ['--apply', C.PRODUCTION_CONFIRM_ARG];
+  const unknown = argv.filter((arg) => !known.includes(arg));
   if (unknown.length) {
-    throw new Error(`Unknown argument(s): ${unknown.join(' ')}. Usage: pnpm fsr:cleanup [--apply]`);
+    throw new Error(
+      `Unknown argument(s): ${unknown.join(' ')}. Usage: pnpm fsr:cleanup [--apply] [${C.PRODUCTION_CONFIRM_ARG}]`
+    );
   }
-  return { apply: argv.includes('--apply') };
+  return { apply: argv.includes('--apply'), production: argv.includes(C.PRODUCTION_CONFIRM_ARG) };
 }
 
 async function connect() {
@@ -296,6 +305,41 @@ function jobIdsWithFsrAfterPlan(entries) {
   return ids;
 }
 
+// What the plan's resets and removals delete with their FSR: the S3 files under
+// jobs/<id>/fsr/ and the FSR's signature requests (spec: server data goes with the FSR).
+async function printServerDataToDelete(entries) {
+  const doomed = entries.filter(
+    ({ fsrDoc, plan }) => fsrDoc && (plan.action === FSR_ACTION.RESET || plan.action === FSR_ACTION.REMOVE)
+  );
+  console.log('\n== Server data deleted with reset/removed FSRs ==');
+  let files = 0;
+  let requests = 0;
+  for (const { job, fsrDoc, plan } of doomed) {
+    const [keys, requestCount] = await Promise.all([
+      listObjectKeys(fsrFolderPrefix(job._id)),
+      FsrSignatureRequest.countDocuments({ fsrDocument: fsrDoc._id }),
+    ]);
+    files += keys.length;
+    requests += requestCount;
+    console.log(
+      `  [${job._id}] ${plan.action} · FSR ${fsrDoc.status} · ${keys.length} file(s) · ${requestCount} signature request(s)`
+    );
+    for (const key of keys) console.log(`      ${key}`);
+  }
+  console.log(`  total: ${doomed.length} FSR(s), ${files} file(s), ${requests} signature request(s)`);
+}
+
+function printOrphans(title, orphans) {
+  const { toDelete, notApproved } = C.splitOrphansByApproval(orphans);
+  console.log(`\n== ${title} ==`);
+  for (const key of toDelete) console.log(`  ${key}`);
+  if (notApproved.length) {
+    console.log('  Not on the approved list (left alone):');
+    for (const key of notApproved) console.log(`    ${key}`);
+  }
+  return { toDelete, notApproved };
+}
+
 function printSummary(label, summary, problems = []) {
   console.log(`${label}${JSON.stringify(summary)} ${C.planVerdict(summary, { problems })}`);
 }
@@ -303,15 +347,18 @@ function printSummary(label, summary, problems = []) {
 // ── Main ─────────────────────────────────────────────────────────────
 
 // Returns the process exit code: 1 when the dry run found PROBLEMS (BLOCKED).
-async function run({ apply }) {
-  console.log(`[fsr:cleanup] database "${mongoose.connection.name}" — ${apply ? 'APPLY' : 'DRY RUN (writes nothing)'}`);
+async function run({ apply, production }) {
+  console.log(
+    `[fsr:cleanup] database "${mongoose.connection.name}"${production ? ' (PRODUCTION)' : ''} — ` +
+      `${apply ? 'APPLY' : 'DRY RUN (writes nothing)'}`
+  );
 
-  // Before any write (and any read): dev shares prod's S3 bucket.
+  // Before any write (and any read): dev shares prod's S3 bucket; prod must delete for real.
   try {
-    C.assertS3DeletesDisabled(process.env);
+    C.assertS3ModeForApply(process.env, { production });
   } catch (err) {
     if (apply) throw err;
-    console.log('WARNING: S3_DELETE_DISABLED is not "true"; --apply would refuse to run.');
+    console.log(`WARNING: --apply would refuse to run: ${err.message}`);
   }
 
   const [customers, jobTypes, settings, jobs, fsrDocCount] = await Promise.all([
@@ -347,15 +394,15 @@ async function run({ apply }) {
   }
 
   if (!apply) {
+    await printServerDataToDelete(entries);
     const orphans = C.findOrphanFsrKeys(await listFsrKeys(), {
       existingJobIds: new Set(jobs.map((job) => String(job._id))),
       jobIdsWithFsr: fsrAfter,
     });
-    console.log('\n== D. Orphan FSR files (would be deleted) ==');
-    for (const key of orphans) console.log(`  ${key}`);
+    const { toDelete } = printOrphans('D. Orphan FSR files (would be deleted)', orphans);
     console.log('\nDRY RUN: nothing was written. Re-run with --apply only after the owner approves.');
     printSummary('', summary, problems);
-    console.log(`${orphans.length} orphan FSR files (expected ${C.EXPECTED_ORPHAN_FILES})`);
+    console.log(`${toDelete.length} approved orphan FSR files to delete (approved list: ${C.APPROVED_ORPHAN_KEYS.length})`);
     if (problems.length) {
       console.log('BLOCKED: --apply would abort before any write. Fix the PROBLEMS above first.');
       return 1;
@@ -396,18 +443,20 @@ async function run({ apply }) {
     existingJobIds: new Set(jobIdsNow.map(String)),
     jobIdsWithFsr: new Set(fsrJobIdsNow.map(String)),
   });
-  console.log('\n== Applying D. Orphan FSR files ==');
-  for (const key of orphans) {
+  const { toDelete, notApproved } = C.splitOrphansByApproval(orphans);
+  console.log('\n== Applying D. Orphan FSR files (approved list only) ==');
+  for (const key of toDelete) {
     const { skipped } = await deleteObject(key);
     console.log(`  ${key}  ${skipped ? 'skipped (S3_DELETE_DISABLED)' : 'deleted'}`);
   }
+  for (const key of notApproved) console.log(`  ${key}  left alone (not approved)`);
 
   // The apply summary is the plan; the truth afterwards comes from a fresh dry run.
   const after = await syncFsrForJobs(await Job.find({}).select(JOB_FIELDS).lean(), { dryRun: true });
   console.log('\nApplied plan:');
   printSummary('', summary);
   console.log(`After apply (fresh dry run): ${JSON.stringify(after.summary)}`);
-  console.log(`${orphans.length} orphan FSR files (expected ${C.EXPECTED_ORPHAN_FILES})`);
+  console.log(`${toDelete.length} approved orphan FSR files handled; ${notApproved.length} other orphan(s) left alone`);
   return 0;
 }
 
@@ -416,7 +465,7 @@ async function run({ apply }) {
   try {
     const args = parseArgs(process.argv.slice(2));
     await connect();
-    C.assertNotProduction(mongoose.connection.name);
+    C.assertDatabaseAllowed(mongoose.connection.name, { production: args.production });
     exitCode = await run(args);
   } catch (err) {
     console.error(`[fsr:cleanup] ${err.message}`);

@@ -3,13 +3,34 @@
 
 const PROD_DB_NAME = 'hosannaElectric';
 
-// The cleanup is dev-only (owner's instruction of 2026-12-04).
+// The cleanup is dev-only (owner's instruction of 2026-12-04) unless production is confirmed.
 function assertNotProduction(dbName) {
   if (typeof dbName !== 'string' || !dbName.trim()) {
     throw new Error('Refusing to run: could not determine the database name.');
   }
   if (dbName.trim().toLowerCase() === PROD_DB_NAME.toLowerCase()) {
-    throw new Error(`Refusing to run: the FSR cleanup is dev-only (database ${PROD_DB_NAME}).`);
+    throw new Error(
+      `Refusing to run: the FSR cleanup is dev-only (database ${PROD_DB_NAME}) unless you pass ${PRODUCTION_CONFIRM_ARG}.`
+    );
+  }
+}
+
+// Production runs only with this exact argument (owner lifted the dev-only rule on
+// 2026-12-08 for the release). Without it, production is refused as before.
+const PRODUCTION_CONFIRM_ARG = `--confirm-production=${PROD_DB_NAME}`;
+
+// Dev always; production only with the confirm argument; the argument on any
+// other database is refused too, so it can't be passed by habit.
+function assertDatabaseAllowed(dbName, { production = false } = {}) {
+  if (!production) {
+    assertNotProduction(dbName);
+    return;
+  }
+  if (typeof dbName !== 'string' || !dbName.trim()) {
+    throw new Error('Refusing to run: could not determine the database name.');
+  }
+  if (dbName.trim() !== PROD_DB_NAME) {
+    throw new Error(`Refusing to run: ${PRODUCTION_CONFIRM_ARG} was given but the database is "${dbName}", not ${PROD_DB_NAME}.`);
   }
 }
 
@@ -19,6 +40,19 @@ function assertNotProduction(dbName) {
 function assertS3DeletesDisabled(env) {
   if (!env || env.S3_DELETE_DISABLED !== 'true') {
     throw new Error('Aborted before any write: S3_DELETE_DISABLED must be true for this dev-only cleanup.');
+  }
+}
+
+// The S3 rule for --apply. Dev shares prod's bucket, so dev needs deletes OFF.
+// Production needs them ON: the owner approved deleting the server data of reset or
+// removed FSRs and the approved orphan files.
+function assertS3ModeForApply(env, { production = false } = {}) {
+  if (!production) {
+    assertS3DeletesDisabled(env);
+    return;
+  }
+  if (env && env.S3_DELETE_DISABLED === 'true') {
+    throw new Error('Aborted before any write: on production S3_DELETE_DISABLED must not be "true" (approved server data would be left behind).');
   }
 }
 
@@ -43,6 +77,29 @@ const JOB_TYPES_TO_DELETE = ['kore'];
 
 const EXPECTED_PLAN = { create: 6, reset: 6, remove: 0, keptSubmitted: 0, unchanged: 14 };
 const EXPECTED_ORPHAN_FILES = 8;
+
+// The orphan files the owner approved deleting (2026-12-04): test uploads under two jobs
+// that exist in neither database. Nothing else is ever deleted as an orphan: dev testing
+// uses the same bucket, so new keys may look orphaned without being approved.
+const APPROVED_ORPHAN_KEYS = [
+  'jobs/6a0eeda37d94c762b40c6e64/fsr/1779426256617-tp4702ja-church-planting-certificate.png',
+  'jobs/6a0eeda37d94c762b40c6e64/fsr/1779426265357-x2nalkj7-sample.png',
+  'jobs/6a0eeda37d94c762b40c6e64/fsr/1779426290409-2vzju3wp-39635.jpg',
+  'jobs/6a0eeda37d94c762b40c6e64/fsr/1779426296492-lm43gy2m-39654.jpg',
+  'jobs/6b03d14e994a213c427f24f9/fsr/1795412350108-c9s4q4t7-Bluehance360_LLP_Mail_-_Estate_Litigation_Page.pdf',
+  'jobs/6b03d14e994a213c427f24f9/fsr/1795412993817-v8sghg6e-Epoq-Lepidoptera.ogg',
+  'jobs/6b03d14e994a213c427f24f9/fsr/1795413012015-3880ntsm-Copy_of_DSCF1224_1_copy_1_.avif',
+  'jobs/6b03d14e994a213c427f24f9/fsr/1795413120239-k6utbkwg-fruitfulness-missing-videos.csv',
+];
+
+function splitOrphansByApproval(orphanKeys) {
+  const approved = new Set(APPROVED_ORPHAN_KEYS);
+  const keys = Array.isArray(orphanKeys) ? orphanKeys : [];
+  return {
+    toDelete: keys.filter((key) => approved.has(key)),
+    notApproved: keys.filter((key) => !approved.has(key)),
+  };
+}
 
 const FSR_KEY_RE = /^jobs\/([0-9a-fA-F]{24})\/fsr\/.+$/;
 
@@ -88,8 +145,13 @@ function planVerdict(summary, { problems = [] } = {}) {
 
 module.exports = {
   PROD_DB_NAME,
+  PRODUCTION_CONFIRM_ARG,
   assertNotProduction,
+  assertDatabaseAllowed,
   assertS3DeletesDisabled,
+  assertS3ModeForApply,
+  APPROVED_ORPHAN_KEYS,
+  splitOrphansByApproval,
   CUSTOMER_FSR_TEMPLATES,
   JOB_TYPE_PROGRAMMING,
   JOB_TYPES_TO_DELETE,
