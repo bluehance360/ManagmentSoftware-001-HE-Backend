@@ -315,6 +315,17 @@ const jobSchema = new mongoose.Schema(
       type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
       default: [],
     },
+    /** Set on a Title 24 job: the programming job it must follow (same tech, done right after). */
+    followsJob: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Job',
+      default: null,
+    },
+    /** When the programming job was done (completed, or FSR sent to sign); the Title 24 job can start from then on. */
+    followReleasedAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -350,5 +361,6 @@ jobSchema.index({ scheduledDate: 1 });
 jobSchema.index({ jobType: 1 });
 jobSchema.index({ parentJob: 1 });
 jobSchema.index({ jobVisitKind: 1 });
+jobSchema.index({ followsJob: 1 });
 
 module.exports = mongoose.model('Job', jobSchema);

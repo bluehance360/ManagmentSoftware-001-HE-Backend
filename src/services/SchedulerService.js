@@ -27,6 +27,7 @@ const NotificationLog = require('../models/NotificationLog');
 const { createNotification } = require('./NotificationService');
 const { JOB_STATUS, ROLES } = require('../config/constants');
 const { FSR_STATUS } = require('./FsrService');
+const { overdueClockStart } = require('../utils/linkedJobs');
 
 // ── Configuration ──────────────────────────────────────────────────
 const TIMEZONE = 'America/Los_Angeles';
@@ -276,17 +277,22 @@ async function checkOverdueAssignedJobs() {
   // ASSIGNED or IN_PROGRESS = assigned to a tech but not yet COMPLETED+.
   const jobs = await Job.find({
     status: { $in: [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS] },
-  }).select('_id title status statusHistory assignedTechnician secondaryAssignedTechnician');
+  }).select(
+    '_id title status statusHistory assignedTechnician secondaryAssignedTechnician followsJob followReleasedAt'
+  );
 
   const now = Date.now();
   let sent = 0;
 
   for (const job of jobs) {
-    const assignedAt = lastAssignedAt(job);
+    // A linked Title 24 job's clock starts when its programming job is done (none while waiting).
+    const lastAssigned = lastAssignedAt(job);
+    if (!lastAssigned) continue;
+    const assignedAt = overdueClockStart(job, lastAssigned);
     if (!assignedAt) continue;
     if (now - assignedAt.getTime() < OVERDUE_HOURS * HOUR_MS) continue;
 
-    // ref = assignment timestamp → a later reassignment yields a new ref and
+    // ref = clock start → a later reassignment (or release) yields a new ref and
     // is allowed to fire its own overdue notification.
     const claimed = await claimNotification(job._id, 'OVERDUE_24H', assignedAt.toISOString());
     if (!claimed) continue;

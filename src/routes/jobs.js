@@ -10,6 +10,8 @@ const FsrSignatureRequest = require('../models/FsrSignatureRequest');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES, JOB_STATUS } = require('../config/constants');
 const JobService = require('../services/JobService');
+const LinkedJobService = require('../services/LinkedJobService');
+const { leadIdOf, releasesOnSignatureLink, linkedDeleteRefusal } = require('../utils/linkedJobs');
 const Customer = require('../models/Customer');
 const { internalJobsFilter } = require('../utils/internalCustomer');
 const TechTimeout = require('../models/TechTimeout');
@@ -1230,6 +1232,7 @@ router.get('/', async (req, res) => {
 
     await annotateJobsWithLinkedReturnFlag(jobs);
     await attachFsrSummariesToJobs(jobs);
+    await LinkedJobService.attachLinkInfo(jobs);
     annotateJobsWithStatusSeen(jobs, req.user);
 
     res.json({
@@ -1563,6 +1566,7 @@ router.get('/:id', async (req, res) => {
       .sort({ scheduledDate: 1 })
       .lean();
 
+    await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
     const data = job.toObject();
     const documentFamilyJobs = await loadDocumentFamilyJobs(job);
     data.documents = mergeFamilyDocuments(documentFamilyJobs);
@@ -1604,6 +1608,8 @@ router.post(
     body('levitonExternalFsrLink').optional().isString().withMessage('External FSR link must be a string'),
     body('siteInfoMode').optional().isIn(['TEXT', 'PDF']).withMessage('Invalid site info mode'),
     body('siteInfoText').optional().isString().withMessage('Site info must be a string'),
+    body('withTitle24').optional().isBoolean().withMessage('withTitle24 must be true or false'),
+    body('title24Title').optional().isString().withMessage('Title 24 job name must be text'),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -1657,18 +1663,42 @@ router.post(
 
       await ensureJobTypeSaved(req.body.jobType);
 
+      // Linked Title 24 job: only for a live (not past) programming job, and the type must exist.
+      const withTitle24 = req.body.withTitle24 === true || req.body.withTitle24 === 'true';
+      let title24Type = null;
+      if (withTitle24) {
+        if (req.body.isPastJob || !(await jobTypeIsProgramming(req.body.jobType))) {
+          return res.status(400).json({
+            success: false,
+            error: 'A linked Title 24 job can only be added to a programming job that is not a past job.',
+          });
+        }
+        title24Type = await LinkedJobService.findTitle24JobType();
+        if (!title24Type) {
+          return res.status(400).json({
+            success: false,
+            error: 'There\'s no "Title 24" job type. Add it under Job Types first.',
+          });
+        }
+      }
       const job = await JobService.createJob(req.body, req.user._id);
       await syncFsrForJob(job, {
         levitonExternalLink: req.body.levitonExternalFsrLink,
       });
+      let follower = null;
+      if (title24Type) {
+        follower = await LinkedJobService.createFollowerFor(job, title24Type.name, req.user._id, req.body.title24Title);
+        await syncFsrForJob(follower);
+      }
       await attachFsrSummariesToJobs([job]);
+      await LinkedJobService.attachLinkInfo(job);
 
       // Notify admins and managers (technicians are not notified about past jobs)
       createNotification({
         type: 'JOB_CREATED',
         message: job.isPastJob
           ? `Past job recorded by ${actorWithRole(req.user)}: "${job.title}" for ${customer.name} (completed ${formatDateOnly(job.scheduledDate)})`
-          : `New job created by ${actorWithRole(req.user)}: "${job.title}" for ${customer.name}`,
+          : `New job created by ${actorWithRole(req.user)}: "${job.title}" for ${customer.name}${follower ? ' (with its Title 24 job)' : ''}`,
         jobId: job._id,
         recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
         excludeUserId: req.user._id,
@@ -1835,6 +1865,12 @@ router.post(
         customerName: requestDoc.jobSnapshot?.customerName || '',
         expiresAt,
       });
+
+      // Sent from the tech's Mark Completed flow (job in progress): programming work is done and only the
+      // customer's signature is outstanding, so a linked Title 24 job is released.
+      if (releasesOnSignatureLink(job)) {
+        await LinkedJobService.releaseFollowerOf(job);
+      }
 
       createNotification({
         type: 'JOB_FSR_SIGNATURE_REQUESTED',
@@ -2591,13 +2627,18 @@ router.post(
     try {
       const parent = await Job.findById(req.params.id)
         .select(
-          '_id title status assignedTechnician secondaryAssignedTechnician parentJob incompleteReturnRequest statusHistory'
+          '_id title status assignedTechnician secondaryAssignedTechnician parentJob incompleteReturnRequest statusHistory followsJob followReleasedAt'
         )
         .populate('parentJob', 'assignedTechnician secondaryAssignedTechnician');
 
       if (!parent) return res.status(404).json({ success: false, error: 'Job not found' });
       if (parent.parentJob) {
         return res.status(400).json({ success: false, error: 'Use the original job, not a return visit row' });
+      }
+      // A waiting Title 24 job hasn't been started, so there's nothing to return to yet.
+      const linkLock = await LinkedJobService.startLock(parent);
+      if (linkLock) {
+        return res.status(400).json({ success: false, error: linkLock });
       }
       if (!canSubmitIncompleteReturnRequest(req.user, parent)) {
         return res.status(403).json({
@@ -2680,6 +2721,7 @@ router.post(
 
       broadcastJobUpdate();
       const updated = await withJobDetailPopulate(Job.findById(parent._id));
+      await LinkedJobService.attachLinkInfo(updated, { detail: true, user: req.user });
       res.status(201).json({ success: true, data: updated });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
@@ -2770,6 +2812,7 @@ router.patch(
 
       broadcastJobUpdate();
       const updated = await withJobDetailPopulate(Job.findById(parent._id));
+      await LinkedJobService.attachLinkInfo(updated, { detail: true, user: req.user });
 
       res.json({
         success: true,
@@ -2801,11 +2844,15 @@ router.post(
     try {
       const parent = await Job.findById(req.params.id)
         .select(
-          '_id title description status customer companyName customerName customerPhone customerEmail address jobType programmingSubtype estimatedCost notes assignedTechnician secondaryAssignedTechnician createdBy parentJob jobVisitKind returnWorkflow incompleteReturnRequest statusHistory documents'
+          '_id title description status customer companyName customerName customerPhone customerEmail address jobType programmingSubtype estimatedCost notes assignedTechnician secondaryAssignedTechnician createdBy parentJob jobVisitKind returnWorkflow incompleteReturnRequest statusHistory documents followsJob followReleasedAt'
         )
         .populate('parentJob', 'assignedTechnician secondaryAssignedTechnician');
 
       if (!parent) return res.status(404).json({ success: false, error: 'Job not found' });
+      const linkGuard = await LinkedJobService.followerGuard(parent);
+      if (linkGuard) {
+        return res.status(400).json({ success: false, error: linkGuard });
+      }
       if (parent.parentJob) {
         return res.status(400).json({ success: false, error: 'Return visits can only be created from the original job, not a return row' });
       }
@@ -2894,6 +2941,8 @@ router.post(
         `Return visit job created for ${normalizedDate} (linked child job).`
       );
       await parent.save();
+      // A waiting Title 24 job follows the programming work to the return visit's date.
+      await LinkedJobService.syncFollower(parent._id, 'date', child, req.user);
 
       const techRecipients = [];
       if (parent.assignedTechnician) techRecipients.push(parent.assignedTechnician);
@@ -3118,6 +3167,16 @@ router.patch(
     }
 
     try {
+      // A Title 24 job waiting on its programming job: can't be started, and only moves with that job.
+      const linkState = await Job.findById(req.params.id).select('title followsJob followReleasedAt').lean();
+      const linkBlock =
+        req.body.status === JOB_STATUS.IN_PROGRESS
+          ? await LinkedJobService.startLock(linkState)
+          : await LinkedJobService.followerGuard(linkState);
+      if (linkBlock) {
+        return res.status(400).json({ success: false, error: linkBlock });
+      }
+
       const result = await JobService.transitionStatus(
         req.params.id,
         req.body.status,
@@ -3131,6 +3190,12 @@ router.patch(
 
       // Build notification recipients based on new status
       const job = result.data;
+      if (req.body.status === JOB_STATUS.CONFIRMED) {
+        await LinkedJobService.syncFollower(job._id, 'confirm', job, req.user);
+      } else if (req.body.status === JOB_STATUS.COMPLETED) {
+        await LinkedJobService.releaseFollowerOf(job);
+      }
+      await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
       const notifRecipientIds = [];
       const notifRoles = [];
       const STATUS_MESSAGES = {
@@ -3209,6 +3274,16 @@ router.patch(
     }
 
     try {
+      // Linked Title 24 job: a waiting one moves only with its programming job; a programming job
+      // can't go to a tech its waiting Title 24 job would refuse. Checked before anything is written.
+      const linkState = await Job.findById(req.params.id).select('title followsJob followReleasedAt').lean();
+      const linkBlock =
+        (await LinkedJobService.followerGuard(linkState)) ||
+        (await LinkedJobService.checkFollowerAssignable(req.params.id, req.body.technicianId));
+      if (linkBlock) {
+        return res.status(400).json({ success: false, error: linkBlock });
+      }
+
       const result = await JobService.assignTechnician(
         req.params.id,
         req.body.technicianId,
@@ -3225,10 +3300,15 @@ router.patch(
 
       // Notify the assigned technician immediately when assigned
       const assignedJob = result.data;
+      const linkedFollower = await LinkedJobService.syncFollower(assignedJob._id, 'assign', assignedJob, req.user);
+      await LinkedJobService.attachLinkInfo(assignedJob, { detail: true, user: req.user });
+      const followerNote = linkedFollower
+        ? ` Its Title 24 job "${linkedFollower.title}" is yours too - do it right after.`
+        : '';
       const assignmentNote = typeof req.body.notes === 'string' ? req.body.notes.trim() : '';
       createNotification({
         type: 'JOB_ASSIGNED',
-        message: `Job "${assignedJob.title}" has been assigned to you by ${actorWithRole(req.user)}. Instructions: ${req.body.notes}`,
+        message: `Job "${assignedJob.title}" has been assigned to you by ${actorWithRole(req.user)}.${followerNote} Instructions: ${req.body.notes}`,
         jobId: assignedJob._id,
         recipientIds: [req.body.technicianId],
         excludeUserId: req.user._id,
@@ -3236,7 +3316,7 @@ router.patch(
       if (req.body.secondaryTechnicianId) {
         createNotification({
           type: 'JOB_ASSIGNED',
-          message: `Job "${assignedJob.title}" has been assigned to you as Secondary Technician by ${actorWithRole(req.user)}. Instructions: ${req.body.notes}`,
+          message: `Job "${assignedJob.title}" has been assigned to you as Secondary Technician by ${actorWithRole(req.user)}.${followerNote} Instructions: ${req.body.notes}`,
           jobId: assignedJob._id,
           recipientIds: [req.body.secondaryTechnicianId],
           excludeUserId: req.user._id,
@@ -3625,6 +3705,11 @@ router.patch(
         return res.status(404).json({ success: false, error: 'Job not found' });
       }
 
+      const linkGuard = await LinkedJobService.followerGuard(job);
+      if (linkGuard) {
+        return res.status(400).json({ success: false, error: linkGuard });
+      }
+
       // Must be in ASSIGNED or IN_PROGRESS to reassign
       const reassignableStatuses = [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS];
       if (!reassignableStatuses.includes(job.status)) {
@@ -3699,6 +3784,11 @@ router.patch(
       if (reassignCertError) {
         return res.status(400).json({ success: false, error: reassignCertError });
       }
+      // The programming job's (or its return visit's) waiting Title 24 job must accept the tech too.
+      const followerCertError = await LinkedJobService.checkFollowerAssignable(leadIdOf(job), req.body.technicianId);
+      if (followerCertError) {
+        return res.status(400).json({ success: false, error: followerCertError });
+      }
 
       // Update job: new technician, reset status to ASSIGNED
       job.assignedTechnician = req.body.technicianId;
@@ -3717,13 +3807,19 @@ router.patch(
       await job.populate('secondaryAssignedTechnician', 'name email certificates');
       await job.populate('createdBy', 'name email');
 
+      const linkedFollower = await LinkedJobService.syncFollower(leadIdOf(job), 'reassign', job, req.user);
+      await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
+      const followerNote = linkedFollower
+        ? ` Its Title 24 job "${linkedFollower.title}" is yours too - do it right after.`
+        : '';
+
       // Reassign notifications: notify only affected technicians.
       // 1) Secondary changed -> notify new secondary + old secondary + unchanged primary
       if (oldSecondaryTechId !== nextSecondaryTechId) {
         if (nextSecondaryTechId) {
           createNotification({
             type: 'JOB_REASSIGNED',
-            message: `You have been assigned to this job as the secondary technician. The primary technician is ${newTechName}.${req.body.notes ? ` Assignment note: ${req.body.notes}` : ''}`,
+            message: `You have been assigned to this job as the secondary technician. The primary technician is ${newTechName}.${followerNote}${req.body.notes ? ` Assignment note: ${req.body.notes}` : ''}`,
             jobId: job._id,
             recipientIds: [nextSecondaryTechId],
             excludeUserId: req.user._id,
@@ -3759,7 +3855,7 @@ router.patch(
           : '';
         createNotification({
           type: 'JOB_REASSIGNED',
-          message: `You have been assigned to this job as the primary technician.${primaryContext}${req.body.notes ? ` Assignment note: ${req.body.notes}` : ''}`,
+          message: `You have been assigned to this job as the primary technician.${primaryContext}${followerNote}${req.body.notes ? ` Assignment note: ${req.body.notes}` : ''}`,
           jobId: job._id,
           recipientIds: [nextTechId],
           excludeUserId: req.user._id,
@@ -3849,6 +3945,7 @@ router.patch(
         await job.populate('assignedTechnician', 'name email certificates');
         await job.populate('secondaryAssignedTechnician', 'name email certificates');
         await job.populate('createdBy', 'name email');
+        await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
         return res.json({ success: true, data: job, message: 'Assignment checklist unchanged' });
       }
 
@@ -3885,6 +3982,7 @@ router.patch(
       await job.populate('assignedTechnician', 'name email certificates');
       await job.populate('secondaryAssignedTechnician', 'name email certificates');
       await job.populate('createdBy', 'name email');
+      await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
 
       broadcastJobUpdate();
       res.json({ success: true, data: job, message: 'Assignment checklist updated' });
@@ -3901,8 +3999,12 @@ router.patch(
   async (req, res) => {
     try {
       const beforeRevertJob = await Job.findById(req.params.id)
-        .select('assignedTechnician secondaryAssignedTechnician status title')
+        .select('assignedTechnician secondaryAssignedTechnician status title followsJob followReleasedAt')
         .lean();
+      const linkGuard = await LinkedJobService.followerGuard(beforeRevertJob);
+      if (linkGuard) {
+        return res.status(400).json({ success: false, error: linkGuard });
+      }
 
       const result = await JobService.revertStatus(req.params.id, req.user);
       if (result.error) {
@@ -3919,6 +4021,14 @@ router.patch(
           { $set: { technicianVisible: false } }
         );
       }
+
+      // A linked Title 24 job that hasn't started steps back with it.
+      if (result.revertedFrom === JOB_STATUS.ASSIGNED) {
+        await LinkedJobService.syncFollower(job._id, 'revertToConfirmed', job, req.user);
+      } else if (result.revertedFrom === JOB_STATUS.CONFIRMED) {
+        await LinkedJobService.syncFollower(job._id, 'revertToTentative', job, req.user);
+      }
+      await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
 
       const message = `Job "${job.title}" status reverted from ${result.revertedFrom} to ${result.revertedTo} by ${actorWithRole(req.user)}`;
       const previousAssignedTechId = beforeRevertJob?.assignedTechnician?.toString();
@@ -3979,6 +4089,88 @@ router.patch(
   }
 );
 
+// ── PATCH /api/jobs/:id/unlink (ADMIN, OFFICE_MANAGER) ──────────────
+// Either job of a linked pair: the Title 24 job keeps its status and techs and becomes a normal job.
+router.patch(
+  '/:id/unlink',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [param('id').isMongoId().withMessage('Invalid job ID')],
+  async (req, res) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) {
+        return res.status(400).json({ success: false, errors: errors.array() });
+      }
+      const result = await LinkedJobService.unlink(req.params.id, req.user);
+      if (result.error) {
+        return res.status(result.status).json({ success: false, error: result.error });
+      }
+      broadcastJobUpdate();
+      res.json({ success: true, data: result.data, message: 'Jobs unlinked' });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+/** Delete a job (not billed) with its files, FSR, receipts and link, and tell the people who could see it. */
+async function deleteJobWithArtifacts(job, user) {
+  const jobTitle = job.title;
+  const techId = job.assignedTechnician?._id;
+  const secondaryTechId = job.secondaryAssignedTechnician?._id;
+  const fsrDoc = await getFsrDocumentByJobId(job._id);
+
+  const s3Keys = [
+    ...(job.documents || []).filter((d) => d?.key).map((d) => d.key),
+    ...(job.assignmentDocumentRequirements || [])
+      .filter((r) => r?.document?.key)
+      .map((r) => r.document.key),
+  ];
+
+  await Job.findByIdAndDelete(job._id);
+
+  if (s3Keys.length) {
+    await Promise.all(s3Keys.map((key) => deleteObject(key).catch(() => null)));
+  }
+  if (fsrDoc) {
+    await fsrDoc.deleteOne();
+  }
+  await deleteFsrDocumentArtifacts({ _id: fsrDoc?._id, job: job._id });
+  await deleteReceiptsForJob(job._id).catch((err) =>
+    console.error('Failed to delete receipts for deleted job:', err.message)
+  );
+  await LinkedJobService.clearLinkToDeletedLead(job._id, jobTitle, user);
+
+  // Notify relevant people based on job visibility
+  const notifRecipientIds = [];
+  const notifRoles = [];
+
+  // Notify tech if the job was already visible to them (ASSIGNED+)
+  const techVisibleStatuses = [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS, JOB_STATUS.COMPLETED];
+  if (techId && techVisibleStatuses.includes(job.status)) {
+    notifRecipientIds.push(techId);
+  }
+  if (secondaryTechId && techVisibleStatuses.includes(job.status)) {
+    notifRecipientIds.push(secondaryTechId);
+  }
+
+  // Notify admins and managers (both can see all jobs including TENTATIVE)
+  notifRoles.push(ROLES.ADMIN, ROLES.OFFICE_MANAGER);
+
+  if (notifRecipientIds.length > 0 || notifRoles.length > 0) {
+    createNotification({
+      type: 'JOB_DELETED',
+      message: `Job "${jobTitle}" has been deleted by ${actorWithRole(user)}`,
+      jobId: null,
+      meta: { jobTitle },
+      recipientIds: notifRecipientIds,
+      recipientRoles: notifRoles,
+      excludeUserId: user._id,
+    });
+  }
+  return jobTitle;
+}
+
 // ── DELETE /api/jobs/:id (ADMIN, OFFICE_MANAGER) ────────────────────
 router.delete(
   '/:id',
@@ -3996,61 +4188,42 @@ router.delete(
         return res.status(400).json({ success: false, error: 'Billed jobs cannot be deleted' });
       }
 
+      // "Delete both": the other job of a linked pair goes too, from either side
+      // (a Title 24 job's programming job, or a programming job's Title 24 job).
+      // Checked before anything is deleted.
+      let linked = null;
+      let linkedLabel = '';
+      if (req.query.withLinked === 'true') {
+        if (job.followsJob) {
+          linked = await Job.findById(job.followsJob).populate('assignedTechnician', 'name email');
+          linkedLabel = 'programming job';
+        } else {
+          linked = await Job.findOne({ followsJob: job._id }).populate('assignedTechnician', 'name email');
+          linkedLabel = 'Title 24 job';
+        }
+      }
+      const linkedRefusal = linkedDeleteRefusal(linked, linkedLabel);
+      if (linkedRefusal) {
+        return res.status(400).json({ success: false, error: linkedRefusal });
+      }
+
+      // The Title 24 job goes first, so the programming job's delete has no link left to clear.
       const jobTitle = job.title;
-      const techId = job.assignedTechnician?._id;
-      const secondaryTechId = job.secondaryAssignedTechnician?._id;
-      const fsrDoc = await getFsrDocumentByJobId(req.params.id);
-
-      const s3Keys = [
-        ...(job.documents || []).filter((d) => d?.key).map((d) => d.key),
-        ...(job.assignmentDocumentRequirements || [])
-          .filter((r) => r?.document?.key)
-          .map((r) => r.document.key),
-      ];
-
-      await Job.findByIdAndDelete(req.params.id);
-
-      if (s3Keys.length) {
-        await Promise.all(s3Keys.map((key) => deleteObject(key).catch(() => null)));
-      }
-      if (fsrDoc) {
-        await fsrDoc.deleteOne();
-      }
-      await deleteFsrDocumentArtifacts({ _id: fsrDoc?._id, job: job._id });
-      await deleteReceiptsForJob(job._id).catch((err) =>
-        console.error('Failed to delete receipts for deleted job:', err.message)
-      );
-
-      // Notify relevant people based on job visibility
-      const notifRecipientIds = [];
-      const notifRoles = [];
-
-      // Notify tech if the job was already visible to them (ASSIGNED+)
-      const techVisibleStatuses = [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS, JOB_STATUS.COMPLETED];
-      if (techId && techVisibleStatuses.includes(job.status)) {
-        notifRecipientIds.push(techId);
-      }
-      if (secondaryTechId && techVisibleStatuses.includes(job.status)) {
-        notifRecipientIds.push(secondaryTechId);
-      }
-
-      // Notify admins and managers (both can see all jobs including TENTATIVE)
-      notifRoles.push(ROLES.ADMIN, ROLES.OFFICE_MANAGER);
-
-      if (notifRecipientIds.length > 0 || notifRoles.length > 0) {
-        createNotification({
-          type: 'JOB_DELETED',
-          message: `Job "${jobTitle}" has been deleted by ${actorWithRole(req.user)}`,
-          jobId: null,
-          meta: { jobTitle },
-          recipientIds: notifRecipientIds,
-          recipientRoles: notifRoles,
-          excludeUserId: req.user._id,
-        });
+      if (linked && job.followsJob) {
+        await deleteJobWithArtifacts(job, req.user);
+        await deleteJobWithArtifacts(linked, req.user);
+      } else {
+        if (linked) await deleteJobWithArtifacts(linked, req.user);
+        await deleteJobWithArtifacts(job, req.user);
       }
 
       broadcastJobUpdate();
-      res.json({ success: true, message: `Job "${jobTitle}" deleted` });
+      res.json({
+        success: true,
+        message: linked
+          ? `Job "${jobTitle}" and its ${linkedLabel} "${linked.title}" deleted`
+          : `Job "${jobTitle}" deleted`,
+      });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }
@@ -4149,6 +4322,11 @@ router.put(
         levitonExternalLink: levitonExternalFsrLink,
       });
       await attachFsrSummariesToJobs([result.data]);
+      if (req.body.scheduledDate !== undefined) {
+        // A waiting Title 24 job keeps the programming job's (or its return visit's) date.
+        await LinkedJobService.syncFollower(leadIdOf(result.data), 'date', result.data, req.user);
+      }
+      await LinkedJobService.attachLinkInfo(result.data, { detail: true, user: req.user });
 
       // Notify relevant people based on job visibility
       const updatedJob = result.data;
