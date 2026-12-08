@@ -13,7 +13,7 @@ const JobService = require('../services/JobService');
 const LinkedJobService = require('../services/LinkedJobService');
 const { leadIdOf, releasesOnSignatureLink, linkedDeleteRefusal } = require('../utils/linkedJobs');
 const Customer = require('../models/Customer');
-const { internalJobsFilter } = require('../utils/internalCustomer');
+const { internalJobsFilter, withCustomerJobsFilter } = require('../utils/internalCustomer');
 const TechTimeout = require('../models/TechTimeout');
 const { createNotification } = require('../services/NotificationService');
 const { getIO } = require('../socket');
@@ -1131,8 +1131,8 @@ router.use(authenticate);
 // ── GET /api/jobs ────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
-    const { status, assignedTechnician, jobType, internal, page = 1, limit = 20 } = req.query;
-    const filter = {};
+    const { status, assignedTechnician, jobType, internal, customer, page = 1, limit = 20 } = req.query;
+    let filter = {};
 
     if (req.user.role === ROLES.TECHNICIAN) {
       const techVisibleStatuses = [
@@ -1215,6 +1215,13 @@ router.get('/', async (req, res) => {
     if (internal === 'true' || internal === 'false') {
       const internalIds = await Customer.find({ isInternal: true }).distinct('_id');
       Object.assign(filter, internalJobsFilter(internal, internalIds));
+    }
+    // One customer: the same jobs as that customer's page (unknown customer → none).
+    if (customer) {
+      const customerDoc = mongoose.isValidObjectId(customer)
+        ? await Customer.findById(customer).select('_id name isInternal').lean()
+        : null;
+      filter = withCustomerJobsFilter(filter, customerDoc);
     }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);

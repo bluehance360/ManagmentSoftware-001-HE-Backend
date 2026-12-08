@@ -141,3 +141,27 @@ test('ensureInternalCustomerWithRetry: keeps failing → gives up after the last
   assert.equal(log.lines.error.length, 1);
   assert.match(log.lines.error[0], /db down/);
 });
+
+// ── Jobs page "Customer" filter ──
+const { withCustomerJobsFilter } = require('../src/utils/internalCustomer');
+
+test('withCustomerJobsFilter: same jobs as the customer page, ANDed with the other filters', () => {
+  const acme = { _id: 'c-acme', name: 'Acme', isInternal: false };
+  const base = { status: 'ASSIGNED', customer: { $nin: ids } };
+  assert.deepEqual(withCustomerJobsFilter(base, acme), {
+    status: 'ASSIGNED',
+    customer: { $nin: ids },
+    $and: [customerJobsQuery(acme)],
+  });
+  // A technician's own $or and an earlier $and are kept.
+  const tech = { $or: [{ assignedTechnician: 't1' }], $and: [{ x: 1 }] };
+  assert.deepEqual(withCustomerJobsFilter(tech, acme), {
+    $or: [{ assignedTechnician: 't1' }],
+    $and: [{ x: 1 }, customerJobsQuery(acme)],
+  });
+  assert.deepEqual(base, { status: 'ASSIGNED', customer: { $nin: ids } }, 'input not changed');
+});
+
+test('withCustomerJobsFilter: unknown customer → no jobs', () => {
+  assert.deepEqual(withCustomerJobsFilter({}, null), { $and: [{ _id: { $exists: false } }] });
+});

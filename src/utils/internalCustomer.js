@@ -29,8 +29,18 @@ function customerJobsQuery(customer) {
   };
 }
 
+/**
+ * The jobs list filtered to one customer: the same jobs as that customer's page, ANDed with the
+ * other filters (a technician's $or, the internal filter's `customer` key). No customer → no jobs.
+ */
+function withCustomerJobsFilter(filter, customer) {
+  const clause = customer ? customerJobsQuery(customer) : { _id: { $exists: false } };
+  return { ...filter, $and: [...(filter.$and || []), clause] };
+}
+
 module.exports = {
   INTERNAL_CUSTOMER_NAME,
   internalJobsFilter,
   customerJobsQuery,
+  withCustomerJobsFilter,
 };
