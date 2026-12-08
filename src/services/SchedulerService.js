@@ -26,7 +26,9 @@ const FsrDocument = require('../models/FsrDocument');
 const NotificationLog = require('../models/NotificationLog');
 const { createNotification } = require('./NotificationService');
 const { JOB_STATUS, ROLES } = require('../config/constants');
-const { FSR_STATUS } = require('./FsrService');
+const { FSR_STATUS, openPastJobFsrsToTechs } = require('./FsrService');
+const { fsrTechReminderApplies } = require('./fsrRules');
+const { overdueClockStart } = require('../utils/linkedJobs');
 
 // ── Configuration ──────────────────────────────────────────────────
 const TIMEZONE = 'America/Los_Angeles';
@@ -276,17 +278,22 @@ async function checkOverdueAssignedJobs() {
   // ASSIGNED or IN_PROGRESS = assigned to a tech but not yet COMPLETED+.
   const jobs = await Job.find({
     status: { $in: [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS] },
-  }).select('_id title status statusHistory assignedTechnician secondaryAssignedTechnician');
+  }).select(
+    '_id title status statusHistory assignedTechnician secondaryAssignedTechnician followsJob followReleasedAt'
+  );
 
   const now = Date.now();
   let sent = 0;
 
   for (const job of jobs) {
-    const assignedAt = lastAssignedAt(job);
+    // A linked Title 24 job's clock starts when its programming job is done (none while waiting).
+    const lastAssigned = lastAssignedAt(job);
+    if (!lastAssigned) continue;
+    const assignedAt = overdueClockStart(job, lastAssigned);
     if (!assignedAt) continue;
     if (now - assignedAt.getTime() < OVERDUE_HOURS * HOUR_MS) continue;
 
-    // ref = assignment timestamp → a later reassignment yields a new ref and
+    // ref = clock start → a later reassignment (or release) yields a new ref and
     // is allowed to fire its own overdue notification.
     const claimed = await claimNotification(job._id, 'OVERDUE_24H', assignedAt.toISOString());
     if (!claimed) continue;
@@ -381,8 +388,8 @@ async function checkStartedJobsWithPendingDocuments() {
 
 // ── Rule 4: FSR visible but not submitted - remind tech ────────────
 //
-// Fires for every IN_PROGRESS job whose FSR is visible to the technician
-// (technicianVisible: true) but has not been submitted yet.
+// Fires for every IN_PROGRESS job, and every Completed past job, whose FSR is
+// visible to the technician (technicianVisible: true) but has not been submitted yet.
 //
 // Schedule: +12h after visibility, then every 24h (+24h, +48h, …).
 // Recipients: assigned technician + secondary technician.
@@ -393,15 +400,14 @@ async function checkFsrTechReminders() {
     status: { $ne: FSR_STATUS.SUBMITTED },
   })
     .select('_id job technicianVisibleAt')
-    .populate('job', '_id title status assignedTechnician secondaryAssignedTechnician');
+    .populate('job', '_id title status isPastJob assignedTechnician secondaryAssignedTechnician');
 
   const now = Date.now();
   let sent = 0;
 
   for (const fsrDoc of fsrDocs) {
     const job = fsrDoc.job;
-    if (!job || job.status !== JOB_STATUS.IN_PROGRESS) continue;
-    if (!job.assignedTechnician) continue;
+    if (!fsrTechReminderApplies(job)) continue;
 
     const checkpoints = getFsrTechCheckpoints(fsrDoc.technicianVisibleAt, now);
     for (const { dueMs, hoursElapsed } of checkpoints) {
@@ -456,10 +462,19 @@ async function checkFsrAdminReminders() {
   return sent;
 }
 
+// ── Rule 6: past job's FSR opens to its technician ─────────────────
+//
+// A past job is recorded as Completed. Its FSR opens to the assigned technician
+// (who is told, then reminded by Rule 4). The job routes open it on record/edit;
+// this catches past jobs recorded before that, and FSRs re-created later.
+async function openPastJobFsrs() {
+  return openPastJobFsrsToTechs();
+}
+
 // ── Runner ─────────────────────────────────────────────────────────
 
 /**
- * Run all three checks. Each is isolated so one failing query never blocks the
+ * Run all checks. Each is isolated so one failing query never blocks the
  * others. Returns a per-rule count of notifications sent (useful for testing).
  */
 async function runAllChecks() {
@@ -469,7 +484,15 @@ async function runAllChecks() {
     startedPendingDocs: 0,
     fsrTechReminders: 0,
     fsrAdminReminders: 0,
+    pastJobFsrsOpened: 0,
   };
+
+  // Past-job FSRs open first; Rule 4 then reminds from the time each was opened.
+  try {
+    result.pastJobFsrsOpened = await openPastJobFsrs();
+  } catch (err) {
+    console.error('[Scheduler] openPastJobFsrs failed:', err.message);
+  }
 
   try {
     result.overdue = await checkOverdueAssignedJobs();
@@ -534,6 +557,7 @@ module.exports = {
   checkStartedJobsWithPendingDocuments,
   checkFsrTechReminders,
   checkFsrAdminReminders,
+  openPastJobFsrs,
   scheduledStartUtc,
   nextDayAtAdminHourUtc,
   getTimezoneOffsetMs,

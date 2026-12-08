@@ -76,3 +76,40 @@ test('isStaleFsrSubmit: a changed form or identity is stale; old clients are not
   assert.equal(R.isStaleFsrSubmit(doc, { fsrIdentity: 'f2:2026-12-05T00:00:00.000Z' }), true);
   assert.equal(R.isStaleFsrSubmit(doc, { templateKey: 'STANDARD' }), true);
 });
+
+// ── Past jobs: the assigned technician fills in the FSR; the job stays Completed ──
+const past = { isPastJob: true, status: 'COMPLETED', assignedTechnician: 't1' };
+
+test('techCanUnlockFsr: job in progress, or a past job in any status', () => {
+  assert.equal(R.techCanUnlockFsr({ status: 'IN_PROGRESS' }), true);
+  assert.equal(R.techCanUnlockFsr(past), true);
+  assert.equal(R.techCanUnlockFsr({ ...past, status: 'BILLED' }), true);
+  assert.equal(R.techCanUnlockFsr({ status: 'ASSIGNED' }), false);
+  assert.equal(R.techCanUnlockFsr({ status: 'COMPLETED' }), false);
+  assert.equal(R.techCanUnlockFsr(null), false);
+});
+
+test('pastJobFsrOpensToTech: a Completed past job with a technician', () => {
+  assert.equal(R.pastJobFsrOpensToTech(past), true);
+  assert.equal(R.pastJobFsrOpensToTech({ ...past, status: 'BILLED' }), false);
+  assert.equal(R.pastJobFsrOpensToTech({ ...past, assignedTechnician: null }), false);
+  assert.equal(R.pastJobFsrOpensToTech({ status: 'COMPLETED', assignedTechnician: 't1' }), false);
+  assert.equal(R.pastJobFsrOpensToTech({ status: 'IN_PROGRESS', assignedTechnician: 't1' }), false);
+  assert.equal(R.pastJobFsrOpensToTech(null), false);
+});
+
+test('fsrTechReminderApplies: job in progress, or a Completed past job; needs a technician', () => {
+  assert.equal(R.fsrTechReminderApplies({ status: 'IN_PROGRESS', assignedTechnician: 't1' }), true);
+  assert.equal(R.fsrTechReminderApplies(past), true);
+  assert.equal(R.fsrTechReminderApplies({ ...past, status: 'BILLED' }), false);
+  assert.equal(R.fsrTechReminderApplies({ status: 'COMPLETED', assignedTechnician: 't1' }), false);
+  assert.equal(R.fsrTechReminderApplies({ status: 'IN_PROGRESS', assignedTechnician: null }), false);
+  assert.equal(R.fsrTechReminderApplies(null), false);
+});
+
+test('pastJobFsrOpenMessage names the job', () => {
+  assert.equal(
+    R.pastJobFsrOpenMessage({ title: 'Adult Day Care' }),
+    'The FSR for past job "Adult Day Care" is open to you. Please fill it in and submit it.'
+  );
+});
