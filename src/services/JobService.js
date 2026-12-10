@@ -21,8 +21,16 @@ const {
   toLocalDateOnly,
   dateOnlyToLocalNoon,
   formatDateOnly,
+  laDateOnly,
 } = require('../utils/dateOnly');
 const { getFsrDocumentByJobId, FSR_STATUS } = require('./FsrService');
+const {
+  incompleteLocksWork,
+  incompleteMoveError,
+  incompleteBilledFrom,
+  jobDateSpan,
+  timeOffReason,
+} = require('../utils/jobEndDate');
 
 /**
  * Look up the JobType doc matching a job's stored jobType name (case-insensitive).
@@ -61,13 +69,14 @@ async function ensureTechCertifiedForJobType(jobTypeName, technicianIds) {
 }
 
 /**
- * Check if a technician is unavailable on a given date.
- * Techs can hold any number of jobs at once; only approved time-off on the
- * job's scheduled day makes them unavailable.
+ * Check if a technician is unavailable for a job's days.
+ * Techs can hold any number of jobs at once; only approved time-off on any day
+ * from the job's scheduled date through its end date makes them unavailable.
  * Returns a reason string if unavailable, or null if available.
  */
-async function checkTechAvailability(technicianId, scheduledDate) {
-  const targetDay = normalizeDateOnly(scheduledDate) || toLocalDateOnly();
+async function checkTechAvailability(technicianId, scheduledDate, endDate) {
+  const today = toLocalDateOnly();
+  const span = jobDateSpan(scheduledDate, endDate) || { from: today, to: today };
 
   const timeout = await TechTimeout.findOne({
     technician: technicianId,
@@ -75,14 +84,41 @@ async function checkTechAvailability(technicianId, scheduledDate) {
       { status: TIMEOUT_REQUEST_STATUS.APPROVED },
       { status: { $exists: false } },
     ],
-    startDate: { $lte: targetDay },
-    endDate: { $gte: targetDay },
+    startDate: { $lte: span.to },
+    endDate: { $gte: span.from },
   }).lean();
 
   if (timeout) {
-    return timeout.reason || 'Currently on time-off / leave';
+    return timeOffReason(timeout, span);
   }
 
+  return null;
+}
+
+/**
+ * Why a job's dates can't move to scheduledDate..endDate (or a return visit with its techs can't be
+ * set on them): one of its assigned techs has approved time-off on any of those days.
+ * Returns the message, ending with `hint`, or null.
+ */
+async function assignedTechsTimeOffError(
+  job,
+  scheduledDate,
+  endDate,
+  hint = 'Pick other dates or reassign the job first.'
+) {
+  const techs = [
+    { id: job.assignedTechnician?._id || job.assignedTechnician, label: 'Technician' },
+    { id: job.secondaryAssignedTechnician?._id || job.secondaryAssignedTechnician, label: 'Secondary technician' },
+  ].filter((tech) => tech.id);
+  const span = jobDateSpan(scheduledDate, endDate);
+  const onDates = span && span.to > span.from ? 'on these dates' : 'on this date';
+  for (const { id, label } of techs) {
+    const reason = await checkTechAvailability(id, scheduledDate, endDate);
+    if (reason) {
+      const tech = await User.findById(id).select('name').lean();
+      return `${label} ${tech?.name || ''} is unavailable ${onDates}: ${reason}. ${hint}`;
+    }
+  }
   return null;
 }
 
@@ -140,6 +176,8 @@ async function createJob(data, userId) {
     title: data.title,
     description: data.description,
     scheduledDate: normalizedScheduledDate,
+    // Optional; past jobs never have one.
+    endDate: (!isPastJob && normalizeDateOnly(data.endDate)) || undefined,
     jobType: typeof data.jobType === 'string' ? data.jobType.trim() : undefined,
     programmingSubtype:
       typeof data.programmingSubtype === 'string'
@@ -218,8 +256,26 @@ async function transitionStatus(jobId, newStatus, user, notes) {
 
   const currentStatus = job.status;
 
+  // 2a) Incomplete (end date passed): never started or completed late. The office bills it
+  //     straight from Assigned / In Progress instead, once the FSR is submitted.
+  const lockedIncomplete = incompleteLocksWork(job, laDateOnly());
+  const billingIncomplete = lockedIncomplete && newStatus === JOB_STATUS.BILLED;
+  if (lockedIncomplete) {
+    const moveError = incompleteMoveError(job, newStatus);
+    if (moveError) return { error: moveError, status: 400 };
+  }
+  if (billingIncomplete) {
+    if (![ROLES.ADMIN, ROLES.OFFICE_MANAGER].includes(user.role)) {
+      return { error: 'Only an admin or office manager can mark an Incomplete job as billed', status: 403 };
+    }
+    const fsrDoc = await getFsrDocumentByJobId(jobId);
+    if (fsrDoc && fsrDoc.status !== FSR_STATUS.SUBMITTED) {
+      return { error: 'The FSR must be submitted before this Incomplete job can be marked as billed.', status: 400 };
+    }
+  }
+
   // 2) Validate transition + role
-  const err = validateTransition(currentStatus, newStatus, user.role);
+  const err = billingIncomplete ? null : validateTransition(currentStatus, newStatus, user.role);
   if (err) return { error: err, status: 400 };
 
   // 2b2) Incomplete / Return: cannot start work while request is pending or approved (OK again after REJECTED / cleared)
@@ -269,6 +325,8 @@ async function transitionStatus(jobId, newStatus, user, notes) {
   const $set = { status: newStatus };
   if (newStatus === JOB_STATUS.COMPLETED) $set.completedAt = new Date();
   if (newStatus === JOB_STATUS.BILLED) $set.billedAt = new Date();
+  // Billed late: record it as Incomplete for good (the scheduler may not have yet).
+  if (billingIncomplete && !job.incompleteAt) $set.incompleteAt = new Date();
 
   const historyEntry = {
     _id: new mongoose.Types.ObjectId(),
@@ -314,7 +372,7 @@ async function assignTechnician(
   secondaryTechnicianId = null,
   assignmentDocumentRequirements = []
 ) {
-  const jobForSchedule = await Job.findById(jobId).select('scheduledDate jobType customer').lean();
+  const jobForSchedule = await Job.findById(jobId).select('scheduledDate endDate jobType customer').lean();
   if (!jobForSchedule) return { error: 'Job not found', status: 404 };
 
   // 1) Verify technician exists and has correct role
@@ -345,8 +403,12 @@ async function assignTechnician(
   if (err) return { error: err, status: 400 };
 
   // 2c) Check technician availability: blocks only if the tech has approved
-  //     time-off on the job's scheduled date (multiple jobs per tech are fine).
-  const unavailReason = await checkTechAvailability(technicianId, jobForSchedule.scheduledDate);
+  //     time-off on any of the job's days (multiple jobs per tech are fine).
+  const unavailReason = await checkTechAvailability(
+    technicianId,
+    jobForSchedule.scheduledDate,
+    jobForSchedule.endDate
+  );
   if (unavailReason) {
     return {
       error: `Technician ${technician.name} is unavailable: ${unavailReason}`,
@@ -356,7 +418,8 @@ async function assignTechnician(
   if (secondaryTechnicianId) {
     const secondaryUnavailReason = await checkTechAvailability(
       secondaryTechnicianId,
-      jobForSchedule.scheduledDate
+      jobForSchedule.scheduledDate,
+      jobForSchedule.endDate
     );
     if (secondaryUnavailReason) {
       return {
@@ -477,6 +540,9 @@ async function updateJobDetails(jobId, data, { isPastJob = false } = {}) {
       safeData.completedAt = dateOnlyToLocalNoon(safeData.scheduledDate);
     }
   }
+  if (safeData.endDate !== undefined) {
+    safeData.endDate = normalizeDateOnly(safeData.endDate); // '' / null → null clears it
+  }
   if (safeData.jobType !== undefined) {
     safeData.jobType = typeof safeData.jobType === 'string' ? safeData.jobType.trim() : safeData.jobType;
   }
@@ -520,7 +586,11 @@ async function revertStatus(jobId, user) {
     return { error: 'Cannot revert - past jobs are recorded as completed', status: 400 };
   }
 
-  const previousStatus = STATUS_ORDER[currentIdx - 1];
+  // A late job billed as Incomplete never was Completed: it goes back to where it was billed from.
+  const previousStatus =
+    job.status === JOB_STATUS.BILLED && job.incompleteAt
+      ? incompleteBilledFrom(job.statusHistory)
+      : STATUS_ORDER[currentIdx - 1];
 
   const $set = { status: previousStatus };
 
@@ -568,6 +638,7 @@ module.exports = {
   revertStatus,
   validateTransition,
   checkTechAvailability,
+  assignedTechsTimeOffError,
   ensureTechCertifiedForJobType,
   findJobTypeByName,
 };

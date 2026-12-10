@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { jobListSort, jobListSkip, scheduledDateRange } = require('../src/utils/jobListQuery');
+const { jobListSort, jobListSkip, withCalendarRange } = require('../src/utils/jobListQuery');
 
 test('jobListSort: by scheduled date for the jobs page, newest created otherwise', () => {
   assert.deepEqual(jobListSort('scheduled_desc'), { scheduledDate: -1, _id: -1 });
@@ -18,12 +18,27 @@ test('jobListSkip: an offset (next batch) wins over the page number', () => {
   assert.equal(jobListSkip({ page: '2', limit: '50', offset: 'x' }), 50, 'bad offset → page');
 });
 
-test('scheduledDateRange: both ends inclusive; only real YYYY-MM-DD dates', () => {
-  assert.deepEqual(scheduledDateRange('2026-12-01', '2026-12-31'), {
-    scheduledDate: { $gte: '2026-12-01', $lte: '2026-12-31' },
+const startsOrRunsInto = (from) => ({ $or: [{ scheduledDate: { $gte: from } }, { endDate: { $gte: from } }] });
+
+test('withCalendarRange: scheduled by the end of the range, and scheduled or still running at its start', () => {
+  assert.deepEqual(withCalendarRange({}, '2026-12-01', '2026-12-31'), {
+    $and: [{ scheduledDate: { $lte: '2026-12-31' } }, startsOrRunsInto('2026-12-01')],
   });
-  assert.deepEqual(scheduledDateRange('2026-12-01', undefined), { scheduledDate: { $gte: '2026-12-01' } });
-  assert.deepEqual(scheduledDateRange(undefined, '2026-12-31'), { scheduledDate: { $lte: '2026-12-31' } });
-  assert.deepEqual(scheduledDateRange('12/01/2026', { $ne: 1 }), {});
-  assert.deepEqual(scheduledDateRange(undefined, undefined), {});
+  assert.deepEqual(withCalendarRange({}, '2026-12-01', undefined), { $and: [startsOrRunsInto('2026-12-01')] });
+  assert.deepEqual(withCalendarRange({}, undefined, '2026-12-31'), { $and: [{ scheduledDate: { $lte: '2026-12-31' } }] });
+});
+
+test('withCalendarRange: only real YYYY-MM-DD dates; no range leaves the filter as it is', () => {
+  const filter = { status: 'ASSIGNED' };
+  assert.equal(withCalendarRange(filter, '12/01/2026', { $ne: 1 }), filter);
+  assert.equal(withCalendarRange(filter, undefined, undefined), filter);
+});
+
+test('withCalendarRange: keeps the filter\'s own $or and $and (technician and customer filters)', () => {
+  const filter = { $or: [{ a: 1 }, { b: 2 }], $and: [{ c: 3 }], status: 'ASSIGNED' };
+  assert.deepEqual(withCalendarRange(filter, '2026-12-01', '2026-12-31'), {
+    $or: [{ a: 1 }, { b: 2 }],
+    status: 'ASSIGNED',
+    $and: [{ c: 3 }, { scheduledDate: { $lte: '2026-12-31' } }, startsOrRunsInto('2026-12-01')],
+  });
 });

@@ -1,6 +1,8 @@
 // Pure FSR rules: no DB, no Mongoose. The form comes from the job's customer;
 // whether a job gets an FSR at all comes from its job type's programming flag.
 
+const { incompleteLocksWork } = require('../utils/jobEndDate');
+
 const FSR_TEMPLATE = {
   STANDARD: 'STANDARD',
   WATTSTOPPER: 'WATTSTOPPER',
@@ -119,9 +121,12 @@ function isStaleFsrSubmit(fsrDoc, { templateKey, fsrIdentity: identity } = {}) {
 
 // ── Past jobs: recorded as Completed; the assigned technician fills in the FSR ──
 
-/** A technician may open (unlock) a job's FSR: while the job is in progress, or any time for a past job. */
-function techCanUnlockFsr(job) {
-  return job?.status === 'IN_PROGRESS' || Boolean(job?.isPastJob);
+/**
+ * A technician may open (unlock) a job's FSR: while the job is in progress, any time for a past job,
+ * or once an Assigned / In Progress job is Incomplete (end date passed; `today` is YYYY-MM-DD).
+ */
+function techCanUnlockFsr(job, today) {
+  return job?.status === 'IN_PROGRESS' || Boolean(job?.isPastJob) || incompleteLocksWork(job, today);
 }
 
 /** A past job whose FSR is opened to its technician (and stays on their reminders): Completed, with a tech. */
@@ -129,10 +134,10 @@ function pastJobFsrOpensToTech(job) {
   return Boolean(job?.isPastJob && job.status === 'COMPLETED' && job.assignedTechnician);
 }
 
-/** The technician gets the open-FSR reminders: job in progress, or a Completed past job. */
+/** The technician gets the open-FSR reminders: job in progress, a Completed past job, or a recorded Incomplete job. */
 function fsrTechReminderApplies(job) {
   if (!job?.assignedTechnician) return false;
-  return job.status === 'IN_PROGRESS' || pastJobFsrOpensToTech(job);
+  return job.status === 'IN_PROGRESS' || pastJobFsrOpensToTech(job) || incompleteLocksWork(job);
 }
 
 function pastJobFsrOpenMessage(job) {

@@ -37,6 +37,7 @@ const scheduler = require('../services/SchedulerService');
     console.log(`  Rule 3  started w/ pending documents: ${result.startedPendingDocs}`);
     console.log(`  Rule 4  FSR unsubmitted - tech:       ${result.fsrTechReminders}`);
     console.log(`  Rule 5  FSR unsubmitted - admin/mgr:  ${result.fsrAdminReminders}`);
+    console.log(`  Rule 7  end date passed:              ${result.pastEndDate}`);
 
     // Drain fire-and-forget notification emails before the process exits
     await require('../services/EmailNotificationService').waitForEmailQueue();

@@ -14,12 +14,19 @@ const LinkedJobService = require('../services/LinkedJobService');
 const { leadIdOf, releasesOnSignatureLink, linkedDeleteRefusal } = require('../utils/linkedJobs');
 const Customer = require('../models/Customer');
 const { internalJobsFilter, withCustomerJobsFilter } = require('../utils/internalCustomer');
-const { jobListSort, jobListSkip, scheduledDateRange } = require('../utils/jobListQuery');
+const { jobListSort, jobListSkip, withCalendarRange } = require('../utils/jobListQuery');
+const {
+  endDateRuleError,
+  endDateChanged,
+  endDateChangeMessage,
+  isIncomplete,
+  INCOMPLETE_DATES_LOCKED_MESSAGE,
+} = require('../utils/jobEndDate');
 const TechTimeout = require('../models/TechTimeout');
 const { createNotification } = require('../services/NotificationService');
 const { getIO } = require('../socket');
 const { sendFsrSignatureRequestEmail } = require('../services/EmailService');
-const { normalizeDateOnly, isDateOnly, toLocalDateOnly, formatDateOnly } = require('../utils/dateOnly');
+const { normalizeDateOnly, isDateOnly, toLocalDateOnly, laDateOnly, formatDateOnly } = require('../utils/dateOnly');
 const {
   buildDocumentKey,
   buildFsrAssetKey,
@@ -1227,8 +1234,8 @@ router.get('/', async (req, res) => {
         : null;
       filter = withCustomerJobsFilter(filter, customerDoc);
     }
-    // Calendar: the month on screen.
-    Object.assign(filter, scheduledDateRange(from, to));
+    // Calendar: the month on screen (a job with an end date shows on every day it runs).
+    filter = withCalendarRange(filter, from, to);
 
     // Jobs page: sorted by scheduled date, next batch by offset. Others: newest created, by page.
     const skip = jobListSkip({ page, limit, offset });
@@ -1616,6 +1623,7 @@ router.post(
     body('jobType').notEmpty().withMessage('Job type is required').isString().withMessage('Job type must be a string'),
     body('programmingSubtype').optional().isString().withMessage('Programming subtype must be a string'),
     body('scheduledDate').notEmpty().withMessage('Scheduled date is required').custom(validateCreateJobDate),
+    body('endDate').optional({ values: 'falsy' }).custom(validateDateOnlyFormat),
     body('isPastJob').optional().isBoolean().withMessage('isPastJob must be true or false'),
     body('technicianId').optional({ values: 'falsy' }).isMongoId().withMessage('Invalid technician ID'),
     body('estimatedCost').optional().isFloat({ min: 0 }).withMessage('Must be a positive number'),
@@ -1674,6 +1682,14 @@ router.post(
         }
       } else {
         delete req.body.technicianId;
+      }
+      const endDateError = endDateRuleError({
+        endDate: normalizeDateOnly(req.body.endDate),
+        scheduledDate: normalizeDateOnly(req.body.scheduledDate),
+        isPastJob: req.body.isPastJob,
+      });
+      if (endDateError) {
+        return res.status(400).json({ success: false, error: endDateError });
       }
 
       await ensureJobTypeSaved(req.body.jobType);
@@ -1973,7 +1989,7 @@ router.post('/:id/fsr/open', async (req, res) => {
   try {
     const job = await Job.findById(req.params.id)
       .select(
-        '_id title address customer customerName companyName assignedTechnician secondaryAssignedTechnician status parentJob jobVisitKind isPastJob'
+        '_id title address customer customerName companyName assignedTechnician secondaryAssignedTechnician status parentJob jobVisitKind isPastJob endDate incompleteAt'
       )
       .populate('customer', 'name address')
       .populate('assignedTechnician', 'name email')
@@ -1993,8 +2009,8 @@ router.post('/:id/fsr/open', async (req, res) => {
     let technicianVisibleUnlocked = false;
 
     if (req.user.role === ROLES.TECHNICIAN && !fsrDoc.technicianVisible) {
-      // A past job stays Completed: its technician can still open and submit the FSR.
-      if (!techCanUnlockFsr(job)) {
+      // A past job stays Completed, an Incomplete job can't be started: their technician can still open and submit the FSR.
+      if (!techCanUnlockFsr(job, laDateOnly())) {
         return res.status(403).json({
           success: false,
           error: 'The FSR is only accessible while the job is in progress.',
@@ -2895,6 +2911,16 @@ router.post(
       }
 
       const normalizedDate = normalizeDateOnly(req.body.scheduledDate);
+      // The return visit keeps this job's techs: none of them may be on approved time-off that day.
+      const timeOffError = await JobService.assignedTechsTimeOffError(
+        parent,
+        normalizedDate,
+        null,
+        'Pick another date for the return visit.'
+      );
+      if (timeOffError) {
+        return res.status(400).json({ success: false, error: timeOffError });
+      }
       const notes = typeof req.body.notes === 'string' ? req.body.notes.trim() : '';
       const paymentDiscussionNeeded =
         req.body.paymentDiscussionNeeded === undefined ? true : Boolean(req.body.paymentDiscussionNeeded);
@@ -3209,7 +3235,8 @@ router.patch(
       const job = result.data;
       if (req.body.status === JOB_STATUS.CONFIRMED) {
         await LinkedJobService.syncFollower(job._id, 'confirm', job, req.user);
-      } else if (req.body.status === JOB_STATUS.COMPLETED) {
+      } else if ([JOB_STATUS.COMPLETED, JOB_STATUS.BILLED].includes(req.body.status)) {
+        // Billed: an Incomplete programming job is billed without ever being Completed.
         await LinkedJobService.releaseFollowerOf(job);
       }
       await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
@@ -3753,29 +3780,32 @@ router.patch(
         });
       }
 
-      // Check new tech availability on scheduled date
+      // Check new tech availability on every day of the job (scheduled date through end date)
       if (job.scheduledDate) {
+        const onDates = job.endDate && job.endDate > job.scheduledDate ? 'on these dates' : 'on this date';
         const unavailReason = await JobService.checkTechAvailability(
           req.body.technicianId,
-          job.scheduledDate
+          job.scheduledDate,
+          job.endDate
         );
         if (unavailReason) {
           const newTech = await User.findById(req.body.technicianId).select('name');
           return res.status(400).json({
             success: false,
-            error: `Technician ${newTech?.name || ''} is unavailable on this date: ${unavailReason}`,
+            error: `Technician ${newTech?.name || ''} is unavailable ${onDates}: ${unavailReason}`,
           });
         }
         if (nextSecondaryTechId) {
           const secondaryUnavailReason = await JobService.checkTechAvailability(
             nextSecondaryTechId,
-            job.scheduledDate
+            job.scheduledDate,
+            job.endDate
           );
           if (secondaryUnavailReason) {
             const secondaryTech = await User.findById(nextSecondaryTechId).select('name');
             return res.status(400).json({
               success: false,
-              error: `Secondary technician ${secondaryTech?.name || ''} is unavailable on this date: ${secondaryUnavailReason}`,
+              error: `Secondary technician ${secondaryTech?.name || ''} is unavailable ${onDates}: ${secondaryUnavailReason}`,
             });
           }
         }
@@ -4031,8 +4061,9 @@ router.patch(
       const job = result.data;
 
       // Reverting from IN_PROGRESS hides the FSR from the technician again
-      // (unless already submitted - a submitted FSR should remain visible)
-      if (result.revertedFrom === JOB_STATUS.IN_PROGRESS) {
+      // (unless already submitted - a submitted FSR should remain visible, and an
+      // Incomplete job's FSR stays open to its technician)
+      if (result.revertedFrom === JOB_STATUS.IN_PROGRESS && !isIncomplete(job, laDateOnly())) {
         await FsrDocument.updateOne(
           { job: job._id, status: { $ne: FSR_STATUS.SUBMITTED } },
           { $set: { technicianVisible: false } }
@@ -4259,6 +4290,8 @@ router.put(
     body('customerEmail').optional().isEmail().withMessage('Invalid customer email'),
     // Past-vs-future rule depends on the job's isPastJob flag - checked in the handler.
     body('scheduledDate').optional().custom(validateDateOnlyFormat),
+    // '' or null removes the end date.
+    body('endDate').optional({ values: 'falsy' }).custom(validateDateOnlyFormat),
     body('estimatedCost').optional().isFloat({ min: 0 }).withMessage('Must be positive'),
     body('actualCost').optional().isFloat({ min: 0 }).withMessage('Must be positive'),
     body('siteInfoMode').optional().isIn(['TEXT', 'PDF']).withMessage('Invalid site info mode'),
@@ -4287,6 +4320,45 @@ router.put(
         );
         if (dateError) {
           return res.status(400).json({ success: false, error: dateError });
+        }
+      }
+
+      // End date: checked against the new (or current) scheduled date; a changed one can't be in the past.
+      const endDateSent = req.body.endDate !== undefined;
+      if (endDateSent) req.body.endDate = normalizeDateOnly(req.body.endDate);
+      const nextEndDate = endDateSent ? req.body.endDate : existingJob.endDate;
+      const endDateIsChanging = endDateSent && endDateChanged(existingJob.endDate, nextEndDate);
+      // Incomplete for good: its dates lock (moving them can't undo a late job).
+      const scheduledDateIsChanging =
+        req.body.scheduledDate !== undefined &&
+        normalizeDateOnly(req.body.scheduledDate) !== existingJob.scheduledDate;
+      if ((endDateIsChanging || scheduledDateIsChanging) && isIncomplete(existingJob, laDateOnly())) {
+        return res.status(400).json({ success: false, error: INCOMPLETE_DATES_LOCKED_MESSAGE });
+      }
+      if (endDateSent || req.body.scheduledDate !== undefined) {
+        const endDateError = endDateRuleError({
+          endDate: nextEndDate,
+          scheduledDate:
+            req.body.scheduledDate !== undefined ? normalizeDateOnly(req.body.scheduledDate) : existingJob.scheduledDate,
+          today: endDateIsChanging ? toLocalDateOnly() : null,
+          isPastJob: endDateIsChanging && Boolean(existingJob.isPastJob),
+        });
+        if (endDateError) {
+          return res.status(400).json({ success: false, error: endDateError });
+        }
+      }
+      // New dates can't land on the assigned techs' approved time-off (any day, scheduled through end date).
+      if (
+        (endDateIsChanging || scheduledDateIsChanging) &&
+        [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS].includes(existingJob.status)
+      ) {
+        const timeOffError = await JobService.assignedTechsTimeOffError(
+          existingJob,
+          scheduledDateIsChanging ? normalizeDateOnly(req.body.scheduledDate) : existingJob.scheduledDate,
+          nextEndDate
+        );
+        if (timeOffError) {
+          return res.status(400).json({ success: false, error: timeOffError });
         }
       }
 
@@ -4362,7 +4434,14 @@ router.put(
 
       createNotification({
         type: 'JOB_UPDATED',
-        message: `Job "${updatedJob.title}" details have been updated by ${actorWithRole(req.user)}`,
+        message: endDateIsChanging
+          ? endDateChangeMessage({
+              title: updatedJob.title,
+              from: existingJob.endDate,
+              to: updatedJob.endDate,
+              actor: actorWithRole(req.user),
+            })
+          : `Job "${updatedJob.title}" details have been updated by ${actorWithRole(req.user)}`,
         jobId: updatedJob._id,
         recipientIds: notifRecipientIds,
         recipientRoles: notifRoles,

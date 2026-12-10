@@ -33,6 +33,17 @@ function dateOnlyToLocalNoon(dateOnly) {
   return new Date(year, month - 1, day, 12, 0, 0, 0);
 }
 
+/** Today's date (YYYY-MM-DD) in America/Los_Angeles, where the jobs are. The server itself runs in UTC. */
+function laDateOnly(date = new Date()) {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  const parts = {};
+  for (const p of dtf.formatToParts(date)) parts[p.type] = p.value;
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
 function formatDateOnly(dateOnly, options = { month: 'short', day: 'numeric', year: 'numeric' }) {
   const normalized = normalizeDateOnly(dateOnly);
   if (!normalized) return '';
@@ -47,5 +58,6 @@ module.exports = {
   isDateOnly,
   toLocalDateOnly,
   dateOnlyToLocalNoon,
+  laDateOnly,
   formatDateOnly,
 };

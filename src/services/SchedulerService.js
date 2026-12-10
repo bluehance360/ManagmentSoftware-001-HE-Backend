@@ -16,6 +16,14 @@
  *   Rule 3  Job is IN_PROGRESS but required documents are still pending
  *           → notify admin + office manager once.
  *
+ *   (Rules 4-6: FSR reminders and past-job FSRs, below.)
+ *
+ *   Rule 7  Job's end date has passed and it isn't completed (any job type)
+ *           → from 08:00 LA the day after: record it as Incomplete for good
+ *           (incompleteAt), open its FSR to the technician, and notify admin,
+ *           office manager, assigned + secondary technician once. A job with an
+ *           end date skips Rule 1.
+ *
  * Deduplication is handled by the NotificationLog collection (claim-before-send
  * against a unique index), so notifications survive restarts without duplicates.
  */
@@ -29,6 +37,15 @@ const { JOB_STATUS, ROLES } = require('../config/constants');
 const { FSR_STATUS, openPastJobFsrsToTechs } = require('./FsrService');
 const { fsrTechReminderApplies } = require('./fsrRules');
 const { overdueClockStart } = require('../utils/linkedJobs');
+const { laDateOnly } = require('../utils/dateOnly');
+const {
+  NOT_DONE_STATUSES,
+  INCOMPLETE_WORK_STATUSES,
+  isPastEndDate,
+  incompleteLocksWork,
+  nextDateOnly,
+  endDatePassedMessage,
+} = require('../utils/jobEndDate');
 
 // ── Configuration ──────────────────────────────────────────────────
 const TIMEZONE = 'America/Los_Angeles';
@@ -279,13 +296,15 @@ async function checkOverdueAssignedJobs() {
   const jobs = await Job.find({
     status: { $in: [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS] },
   }).select(
-    '_id title status statusHistory assignedTechnician secondaryAssignedTechnician followsJob followReleasedAt'
+    '_id title status statusHistory assignedTechnician secondaryAssignedTechnician followsJob followReleasedAt endDate'
   );
 
   const now = Date.now();
   let sent = 0;
 
   for (const job of jobs) {
+    // A job with an end date is told about once that date has passed (Rule 7) instead.
+    if (job.endDate) continue;
     // A linked Title 24 job's clock starts when its programming job is done (none while waiting).
     const lastAssigned = lastAssignedAt(job);
     if (!lastAssigned) continue;
@@ -388,8 +407,9 @@ async function checkStartedJobsWithPendingDocuments() {
 
 // ── Rule 4: FSR visible but not submitted - remind tech ────────────
 //
-// Fires for every IN_PROGRESS job, and every Completed past job, whose FSR is
-// visible to the technician (technicianVisible: true) but has not been submitted yet.
+// Fires for every IN_PROGRESS job, every Completed past job, and every Incomplete job
+// not billed yet, whose FSR is visible to the technician (technicianVisible: true) but
+// has not been submitted yet.
 //
 // Schedule: +12h after visibility, then every 24h (+24h, +48h, …).
 // Recipients: assigned technician + secondary technician.
@@ -400,7 +420,7 @@ async function checkFsrTechReminders() {
     status: { $ne: FSR_STATUS.SUBMITTED },
   })
     .select('_id job technicianVisibleAt')
-    .populate('job', '_id title status isPastJob assignedTechnician secondaryAssignedTechnician');
+    .populate('job', '_id title status isPastJob incompleteAt assignedTechnician secondaryAssignedTechnician');
 
   const now = Date.now();
   let sent = 0;
@@ -438,14 +458,15 @@ async function checkFsrAdminReminders() {
     status: { $ne: FSR_STATUS.SUBMITTED },
   })
     .select('_id job technicianVisibleAt')
-    .populate('job', '_id title status assignedTechnician');
+    .populate('job', '_id title status incompleteAt assignedTechnician');
 
   const now = Date.now();
   let sent = 0;
 
   for (const fsrDoc of fsrDocs) {
     const job = fsrDoc.job;
-    if (!job || job.status !== JOB_STATUS.IN_PROGRESS) continue;
+    // In progress, or Incomplete (end date passed) and not billed yet.
+    if (!job || (job.status !== JOB_STATUS.IN_PROGRESS && !incompleteLocksWork(job))) continue;
 
     const checkpoints = getFsrAdminCheckpoints(fsrDoc.technicianVisibleAt, now);
     for (const { dueMs } of checkpoints) {
@@ -471,6 +492,73 @@ async function openPastJobFsrs() {
   return openPastJobFsrsToTechs();
 }
 
+// ── Rule 7: end date passed, job not completed → Incomplete ────────
+//
+// Any job type. Once the day after its end date reaches 08:00 LA, an unfinished job is
+// recorded as Incomplete for good (it can't be started or completed any more; the office
+// bills it instead), its FSR opens to the assigned technician (so Rules 4 & 5 remind until
+// it's submitted), and admin, office manager, assigned + secondary technician are told once.
+// ref = endDate (an Incomplete job's dates are locked).
+async function checkJobsPastEndDate() {
+  const today = laDateOnly(new Date());
+  const jobs = await Job.find({
+    endDate: { $type: 'string', $lt: today },
+    status: { $in: NOT_DONE_STATUSES },
+    isPastJob: { $ne: true },
+  }).select('_id title status endDate isPastJob assignedTechnician secondaryAssignedTechnician');
+  if (!jobs.length) return 0;
+
+  const ids = jobs.map((job) => job._id);
+  // A job whose work moved to a return visit isn't flagged (the web shows it as "Return set").
+  const [withReturnVisit, pendingFsrJobIds] = await Promise.all([
+    Job.distinct('parentJob', { parentJob: { $in: ids }, jobVisitKind: 'RETURN' }),
+    FsrDocument.distinct('job', { job: { $in: ids }, status: { $ne: FSR_STATUS.SUBMITTED } }),
+  ]);
+  const returnSet = new Set(withReturnVisit.map(String));
+  const fsrPendingSet = new Set(pendingFsrJobIds.map(String));
+
+  const now = Date.now();
+  let sent = 0;
+
+  for (const job of jobs) {
+    if (!isPastEndDate(job, today) || returnSet.has(String(job._id))) continue;
+    const noticeAt = scheduledStartUtc(nextDateOnly(job.endDate));
+    if (!noticeAt || now < noticeAt.getTime()) continue;
+
+    await Job.updateOne(
+      { _id: job._id, incompleteAt: null, status: { $in: NOT_DONE_STATUSES } },
+      { $set: { incompleteAt: new Date() } }
+    );
+    // The technician can fill in the FSR (even if never started). The notice below says so;
+    // a tech assigned later finds it open too.
+    if (job.assignedTechnician && INCOMPLETE_WORK_STATUSES.includes(job.status)) {
+      await FsrDocument.updateOne(
+        { job: job._id, technicianVisible: { $ne: true }, status: { $ne: FSR_STATUS.SUBMITTED } },
+        { $set: { technicianVisible: true, technicianVisibleAt: new Date() } }
+      );
+    }
+
+    const claimed = await claimNotification(job._id, 'END_DATE_PASSED', job.endDate);
+    if (!claimed) continue;
+
+    await createNotification({
+      type: 'JOB_OVERDUE_INCOMPLETE',
+      message: endDatePassedMessage({
+        title: job.title,
+        endDate: job.endDate,
+        fsrPending: fsrPendingSet.has(String(job._id)),
+      }),
+      jobId: job._id,
+      recipientIds: [job.assignedTechnician, job.secondaryAssignedTechnician].filter(Boolean),
+      recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
+      dedupeKey: `end-date-passed:${job._id}:${job.endDate}`,
+    });
+    sent += 1;
+  }
+
+  return sent;
+}
+
 // ── Runner ─────────────────────────────────────────────────────────
 
 /**
@@ -485,6 +573,7 @@ async function runAllChecks() {
     fsrTechReminders: 0,
     fsrAdminReminders: 0,
     pastJobFsrsOpened: 0,
+    pastEndDate: 0,
   };
 
   // Past-job FSRs open first; Rule 4 then reminds from the time each was opened.
@@ -518,6 +607,11 @@ async function runAllChecks() {
     result.fsrAdminReminders = await checkFsrAdminReminders();
   } catch (err) {
     console.error('[Scheduler] checkFsrAdminReminders failed:', err.message);
+  }
+  try {
+    result.pastEndDate = await checkJobsPastEndDate();
+  } catch (err) {
+    console.error('[Scheduler] checkJobsPastEndDate failed:', err.message);
   }
 
   return result;
@@ -557,8 +651,10 @@ module.exports = {
   checkStartedJobsWithPendingDocuments,
   checkFsrTechReminders,
   checkFsrAdminReminders,
+  checkJobsPastEndDate,
   openPastJobFsrs,
   scheduledStartUtc,
+  laDateOnly,
   nextDayAtAdminHourUtc,
   getTimezoneOffsetMs,
   jobHasMissingRequiredDocuments,

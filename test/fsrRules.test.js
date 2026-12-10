@@ -89,6 +89,15 @@ test('techCanUnlockFsr: job in progress, or a past job in any status', () => {
   assert.equal(R.techCanUnlockFsr(null), false);
 });
 
+test('techCanUnlockFsr: an Incomplete job that is Assigned or In Progress (stored, or end date passed)', () => {
+  const at = new Date();
+  assert.equal(R.techCanUnlockFsr({ status: 'ASSIGNED', incompleteAt: at }), true);
+  assert.equal(R.techCanUnlockFsr({ status: 'ASSIGNED', endDate: '2026-12-10' }, '2026-12-11'), true);
+  assert.equal(R.techCanUnlockFsr({ status: 'ASSIGNED', endDate: '2026-12-10' }, '2026-12-10'), false);
+  assert.equal(R.techCanUnlockFsr({ status: 'CONFIRMED', incompleteAt: at }), false);
+  assert.equal(R.techCanUnlockFsr({ status: 'BILLED', incompleteAt: at }), false);
+});
+
 test('pastJobFsrOpensToTech: a Completed past job with a technician', () => {
   assert.equal(R.pastJobFsrOpensToTech(past), true);
   assert.equal(R.pastJobFsrOpensToTech({ ...past, status: 'BILLED' }), false);
@@ -105,6 +114,13 @@ test('fsrTechReminderApplies: job in progress, or a Completed past job; needs a 
   assert.equal(R.fsrTechReminderApplies({ status: 'COMPLETED', assignedTechnician: 't1' }), false);
   assert.equal(R.fsrTechReminderApplies({ status: 'IN_PROGRESS', assignedTechnician: null }), false);
   assert.equal(R.fsrTechReminderApplies(null), false);
+});
+
+test('fsrTechReminderApplies: a recorded Incomplete job still Assigned (not started)', () => {
+  const at = new Date();
+  assert.equal(R.fsrTechReminderApplies({ status: 'ASSIGNED', assignedTechnician: 't1', incompleteAt: at }), true);
+  assert.equal(R.fsrTechReminderApplies({ status: 'ASSIGNED', assignedTechnician: 't1' }), false);
+  assert.equal(R.fsrTechReminderApplies({ status: 'BILLED', assignedTechnician: 't1', incompleteAt: at }), false);
 });
 
 test('pastJobFsrOpenMessage names the job', () => {

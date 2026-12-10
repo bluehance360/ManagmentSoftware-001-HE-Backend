@@ -225,6 +225,19 @@ const jobSchema = new mongoose.Schema(
       type: String,
       match: [DATE_ONLY_RE, 'scheduledDate must be in YYYY-MM-DD format'],
     },
+    /** Optional last day of the work (YYYY-MM-DD, never before scheduledDate). Once it has passed, an unfinished job is Incomplete. */
+    endDate: {
+      type: String,
+      match: [DATE_ONLY_RE, 'endDate must be in YYYY-MM-DD format'],
+    },
+    /**
+     * When the job was recorded as Incomplete (its end date passed before it was completed).
+     * Incomplete for good from then on: never started or completed; the office bills it instead.
+     */
+    incompleteAt: {
+      type: Date,
+      default: null,
+    },
     status: {
       type: String,
       enum: Object.values(JOB_STATUS),

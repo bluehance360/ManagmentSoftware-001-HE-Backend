@@ -1,4 +1,4 @@
-// Pure query pieces for GET /api/jobs: sort, skip and the scheduled-date range.
+// Pure query pieces for GET /api/jobs: sort, skip and the calendar date range.
 const { DATE_ONLY_RE } = require('./dateOnly');
 
 /** Jobs page: by scheduled date (dates are YYYY-MM-DD text, so text order is date order). Others: newest created. */
@@ -14,12 +14,21 @@ function jobListSkip({ page, limit, offset }) {
   return (Math.max(parseInt(page, 10) || 1, 1) - 1) * (parseInt(limit, 10) || 0);
 }
 
-/** Calendar month: jobs scheduled from `from` to `to`, both inclusive. Anything not a YYYY-MM-DD date is ignored. */
-function scheduledDateRange(from, to) {
-  const range = {};
-  if (typeof from === 'string' && DATE_ONLY_RE.test(from)) range.$gte = from;
-  if (typeof to === 'string' && DATE_ONLY_RE.test(to)) range.$lte = to;
-  return Object.keys(range).length ? { scheduledDate: range } : {};
+function isDateOnly(value) {
+  return typeof value === 'string' && DATE_ONLY_RE.test(value);
 }
 
-module.exports = { jobListSort, jobListSkip, scheduledDateRange };
+/**
+ * Calendar month: the jobs on the calendar between `from` and `to` (both inclusive). A job is on
+ * every day from its scheduled date to its end date (or only its scheduled date), so one that
+ * started before `from` still counts when it runs into the range. Anything not a YYYY-MM-DD date is
+ * ignored. Added under `$and`, so it never replaces another `$or` on the filter.
+ */
+function withCalendarRange(filter, from, to) {
+  const clauses = [];
+  if (isDateOnly(to)) clauses.push({ scheduledDate: { $lte: to } });
+  if (isDateOnly(from)) clauses.push({ $or: [{ scheduledDate: { $gte: from } }, { endDate: { $gte: from } }] });
+  return clauses.length ? { ...filter, $and: [...(filter.$and || []), ...clauses] } : filter;
+}
+
+module.exports = { jobListSort, jobListSkip, withCalendarRange };

@@ -6,11 +6,12 @@ Time-based job notifications, evaluated by a single in-process cron task.
 
 | Rule | Trigger | Recipients |
 |------|---------|------------|
-| **1 - Overdue assigned job** | A job has been `ASSIGNED` for **24+ hours** and is not yet `COMPLETED` | Admin, Office Manager, assigned technician, secondary technician |
+| **1 - Overdue assigned job** | A job **without an end date** has been `ASSIGNED` for **24+ hours** and is not yet `COMPLETED` | Admin, Office Manager, assigned technician, secondary technician |
 | **2 - Documents missing before schedule** | A not-yet-started job has missing required documents as its scheduled date approaches - reminders at **24h / 12h / 6h / 3h / 1h** before the scheduled time | Admin, Office Manager |
 | **3 - Started with pending documents** | A job is `IN_PROGRESS` but still has missing required documents | Admin, Office Manager |
 | **4 - FSR unsubmitted (tech reminder)** | FSR became visible to the technician but has not been submitted - reminders at **+12h**, then **every 24h** | Assigned technician, secondary technician |
 | **5 - FSR unsubmitted (admin/manager reminder)** | Same FSR condition, targeted at leadership - first at **next day 11:00 AM LA**, then **+12h** (11:00 PM), then **every 24h** | Admin, Office Manager |
+| **7 - End date passed → Incomplete** | A job of any type has an `endDate` that has passed and is still Tentative / Confirmed / Assigned / In Progress (not a past job, no return visit). From **08:00 LA the day after** the end date: the job is recorded as Incomplete for good (`incompleteAt`; it can't be started or completed any more, the office bills it instead), its FSR opens to the assigned technician, and a notice is sent **once**. Rules 4 & 5 remind about the FSR until it's submitted. | Admin, Office Manager, assigned technician, secondary technician |
 
 ## How it works
 
@@ -46,6 +47,7 @@ This makes the system safe across server restarts and overlapping ticks: the led
 | 3 | `DOC_STARTED_PENDING` | `''` (empty) | Fires exactly once per job. |
 | 4 | `FSR_TECH_REMINDER` | ISO timestamp of the exact due instant | **Each checkpoint is independently deduplicated.** If the FSR is hidden and re-revealed (e.g. admin reverts the job), `technicianVisibleAt` is updated and an entirely new set of checkpoints fires. |
 | 5 | `FSR_ADMIN_REMINDER` | ISO timestamp of the exact due instant | Same reset behaviour as Rule 4 - reverts that clear `technicianVisible` restart the admin clock too. |
+| 7 | `END_DATE_PASSED` | the job's `endDate` | Fires once per job: an Incomplete job's dates are locked. |
 
 ## Scheduled-time assumption & timezone
 
@@ -193,6 +195,20 @@ This runs all three checks once against the live DB and prints how many notifica
 > node -e "console.log(require('./src/services/SchedulerService').nextDayAtAdminHourUtc(new Date()).toISOString())"
 > # => UTC instant for 11:00 AM LA tomorrow
 > ```
+
+### Rule 7 - end date passed
+
+1. Create a job (any type) with an End Date, e.g. tomorrow.
+2. Back-date it in MongoDB so the end date was two days ago (the scheduled date must not be after it):
+   ```js
+   db.jobs.updateOne(
+     { _id: ObjectId("<jobId>") },
+     { $set: { scheduledDate: "<3 days ago, YYYY-MM-DD>", endDate: "<2 days ago, YYYY-MM-DD>" } }
+   )
+   ```
+3. Run `pnpm run notify:check` → expect **Rule 7 = 1**.
+4. Verify admins, managers and the assigned technician(s) received `JOB_OVERDUE_INCOMPLETE` ("passed its end date … now Incomplete"), the job has `incompleteAt` set, and its FSR (if any) has `technicianVisible: true`.
+5. Run again → **Rule 7 = 0** (deduped).
 
 ### Verifying the live cron
 

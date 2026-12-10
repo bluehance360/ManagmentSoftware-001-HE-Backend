@@ -14,6 +14,7 @@ const {
   toLocalDateOnly,
   formatDateOnly,
 } = require('../utils/dateOnly');
+const { jobDateSpan, timeOffReason } = require('../utils/jobEndDate');
 
 const router = express.Router();
 router.use(authenticate);
@@ -114,16 +115,16 @@ function approvedTimeoutQuery(extra = {}) {
   };
 }
 
-// ── Helper: get unavailable technicians for a date ──────────────────
+// ── Helper: get unavailable technicians for a date, or a job's date range ──
 // Only approved time-off makes a tech unavailable; having other jobs that day does not.
-async function getUnavailableTechs(date) {
-  const day = normalizeDateOnly(date);
-  if (!isDateOnly(day)) return [];
+async function getUnavailableTechs(date, endDate) {
+  const span = jobDateSpan(date, endDate);
+  if (!span) return [];
 
-  // Techs with timeout entries overlapping this date
+  // Techs with timeout entries overlapping any of these days
   const timeouts = await TechTimeout.find(approvedTimeoutQuery({
-    startDate: { $lte: day },
-    endDate: { $gte: day },
+    startDate: { $lte: span.to },
+    endDate: { $gte: span.from },
   }))
     .populate('technician', 'name email')
     .lean();
@@ -139,32 +140,37 @@ async function getUnavailableTechs(date) {
     }
     map[id].reasons.push({
       type: 'TIMEOUT',
-      detail: t.reason || 'Timeout / leave',
+      detail: timeOffReason(t, span, 'Timeout / leave'),
     });
   }
 
   return Object.values(map);
 }
 
-// ── GET /api/tech-timeouts/availability?date=YYYY-MM-DD ─────────────
-// Returns unavailable-tech list for a given date (ADMIN, OFFICE_MANAGER)
+// ── GET /api/tech-timeouts/availability?date=YYYY-MM-DD[&endDate=YYYY-MM-DD] ──
+// Returns unavailable-tech list for a given date, or for every day through endDate
+// (a job's date range) (ADMIN, OFFICE_MANAGER)
 router.get(
   '/availability',
   authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
   async (req, res) => {
     try {
-      const { date } = req.query;
+      const { date, endDate } = req.query;
       if (!date) return res.status(400).json({ success: false, error: 'date query param is required' });
       const normalizedDate = normalizeDateOnly(date);
       if (!isDateOnly(normalizedDate)) {
         return res.status(400).json({ success: false, error: 'date must be in YYYY-MM-DD format' });
+      }
+      const normalizedEndDate = endDate ? normalizeDateOnly(endDate) : null;
+      if (endDate && !isDateOnly(normalizedEndDate)) {
+        return res.status(400).json({ success: false, error: 'endDate must be in YYYY-MM-DD format' });
       }
 
       const allTechs = await User.find({ role: ROLES.TECHNICIAN, isActive: true })
         .select('name email')
         .lean();
 
-      const unavailable = await getUnavailableTechs(normalizedDate);
+      const unavailable = await getUnavailableTechs(normalizedDate, normalizedEndDate);
       const unavailableIds = unavailable.map((u) => u.technician._id.toString());
 
       res.json({

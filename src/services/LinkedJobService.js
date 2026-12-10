@@ -137,15 +137,15 @@ async function startLock(job) {
 /**
  * Before assigning / reassigning a programming job: would its waiting Title 24 job accept this
  * primary tech? Certification for the Title 24 type, and availability on the Title 24 job's own
- * date (it can differ, e.g. after a return visit or a direct edit).
+ * dates (they can differ, e.g. after a return visit or a direct edit).
  */
 async function checkFollowerAssignable(leadId, primaryTechId) {
-  const follower = await findFollower(leadId, 'title jobType status scheduledDate followsJob followReleasedAt');
+  const follower = await findFollower(leadId, 'title jobType status scheduledDate endDate followsJob followReleasedAt');
   if (!follower || !L.isWaiting(follower) || !L.isNotStarted(follower)) return null;
   const certError = await JobService.ensureTechCertifiedForJobType(follower.jobType, [primaryTechId]);
   const unavailableReason =
     !certError && follower.scheduledDate
-      ? await JobService.checkTechAvailability(primaryTechId, follower.scheduledDate)
+      ? await JobService.checkTechAvailability(primaryTechId, follower.scheduledDate, follower.endDate)
       : null;
   if (!certError && !unavailableReason) return null;
   const tech = await User.findById(primaryTechId).select('name').lean();

@@ -83,6 +83,21 @@ test('followerSyncPlan date: takes the source job date', () => {
   assert.deepEqual(L.followerSyncPlan('date', follower(), { scheduledDate: '2026-12-12' }), { scheduledDate: '2026-12-12' });
 });
 
+test('followerSyncPlan date: keeps its own end date unless the new date passes it', () => {
+  assert.deepEqual(
+    L.followerSyncPlan('date', follower({ endDate: '2026-12-14' }), { scheduledDate: '2026-12-12' }),
+    { scheduledDate: '2026-12-12' }
+  );
+  assert.deepEqual(
+    L.followerSyncPlan('date', follower({ endDate: '2026-12-12' }), { scheduledDate: '2026-12-12' }),
+    { scheduledDate: '2026-12-12' }
+  );
+  assert.deepEqual(
+    L.followerSyncPlan('date', follower({ endDate: '2026-12-11' }), { scheduledDate: '2026-12-12' }),
+    { scheduledDate: '2026-12-12', endDate: null }
+  );
+});
+
 test('followerSyncPlan: a started, released or unlinked follower is never changed', () => {
   assert.equal(L.followerSyncPlan('reassign', follower({ status: 'IN_PROGRESS' }), lead), null);
   assert.equal(L.followerSyncPlan('date', follower({ status: 'COMPLETED' }), lead), null);

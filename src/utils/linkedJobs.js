@@ -65,7 +65,10 @@ function followerSyncPlan(change, follower, source) {
     case 'revertToTentative':
       return follower.status === 'CONFIRMED' ? { status: 'TENTATIVE' } : null;
     case 'date':
-      return { scheduledDate: source.scheduledDate };
+      // Its own end date stays, unless the new date would come after it.
+      return follower.endDate && source.scheduledDate && follower.endDate < source.scheduledDate
+        ? { scheduledDate: source.scheduledDate, endDate: null }
+        : { scheduledDate: source.scheduledDate };
     default:
       return null;
   }
