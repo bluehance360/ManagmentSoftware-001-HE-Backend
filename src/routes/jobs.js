@@ -1288,6 +1288,27 @@ router.get(
   }
 );
 
+// ── GET /api/jobs/tech-open-jobs (ADMIN, OFFICE_MANAGER) ─────────────
+// Jobs held by techs that aren't completed yet (Assigned / In Progress), so the office sees what a tech
+// already has before giving them another job. A job whose work moved to its return visit is left out:
+// the return visit is listed instead.
+router.get(
+  '/tech-open-jobs',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  async (req, res) => {
+    try {
+      const jobs = await Job.find({ status: { $in: [JOB_STATUS.ASSIGNED, JOB_STATUS.IN_PROGRESS] } })
+        .select('title status scheduledDate endDate incompleteAt parentJob assignedTechnician secondaryAssignedTechnician')
+        .sort({ scheduledDate: 1 })
+        .lean();
+      await annotateJobsWithLinkedReturnFlag(jobs);
+      return res.json({ success: true, data: jobs.filter((job) => !job.hasLinkedReturnVisit) });
+    } catch (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
 // ── GET /api/jobs/job-types ─────────────────────────────────────────
 router.get('/job-types', async (req, res) => {
   try {
