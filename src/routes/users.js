@@ -3,7 +3,7 @@ const { body, param, validationResult } = require('express-validator');
 const User = require('../models/User');
 const JobType = require('../models/JobType');
 const { authenticate, authorize } = require('../middleware/auth');
-const { ROLES } = require('../config/constants');
+const { ROLES, TECH_CALENDAR_COLORS } = require('../config/constants');
 const { sendAccountDeletedEmail } = require('../services/EmailService');
 const { getDownloadUrl, deleteObject } = require('../services/S3Service');
 
@@ -54,7 +54,7 @@ router.get(
       const technicians = await User.find({
         role: ROLES.TECHNICIAN,
         isActive: true,
-      }).select('name email certificates').lean();
+      }).select('name email certificates calendarColor').lean();
 
       res.json({
         success: true,
@@ -224,6 +224,38 @@ router.delete(
       }
 
       res.json({ success: true, data: { certificates: tech.certificates } });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+/**
+ * @route   PATCH /api/users/:id/calendar-color
+ * @desc    Set a technician's calendar colour ('' clears it)
+ * @access  Private (ADMIN, OFFICE_MANAGER)
+ */
+router.patch(
+  '/:id/calendar-color',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('id').isMongoId().withMessage('Invalid technician ID'),
+    body('calendarColor').isIn(['', ...TECH_CALENDAR_COLORS]).withMessage('Unknown calendar colour'),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    try {
+      const tech = await User.findOneAndUpdate(
+        { _id: req.params.id, role: ROLES.TECHNICIAN },
+        { $set: { calendarColor: req.body.calendarColor } },
+        { new: true }
+      ).select('name calendarColor');
+      if (!tech) return res.status(404).json({ success: false, error: 'Technician not found' });
+      res.json({ success: true, data: { calendarColor: tech.calendarColor } });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }

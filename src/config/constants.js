@@ -78,6 +78,9 @@ const RECEIPT_MAX_PHOTOS = 5;
 /** $100,000 - a sanity cap that catches typos like a missing decimal point. */
 const RECEIPT_MAX_AMOUNT_CENTS = 10_000_000;
 
+/** Technicians' calendar colours (keys only; the web app's utils/techColors.js holds the shades). */
+const TECH_CALENDAR_COLORS = ['grey', 'blue', 'orange', 'red', 'yellow', 'green', 'teal', 'indigo', 'purple', 'pink', 'brown'];
+
 module.exports = {
   ROLES,
   JOB_STATUS,
@@ -86,4 +89,5 @@ module.exports = {
   RECEIPT_STATUS,
   RECEIPT_MAX_PHOTOS,
   RECEIPT_MAX_AMOUNT_CENTS,
+  TECH_CALENDAR_COLORS,
 };

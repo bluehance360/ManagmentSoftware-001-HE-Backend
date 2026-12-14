@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
-const { ROLES } = require('../config/constants');
+const { ROLES, TECH_CALENDAR_COLORS } = require('../config/constants');
 
 // Certificate file attached to an older certification. New certifications are marked
 // without a document, so this is optional.
@@ -75,6 +75,12 @@ const userSchema = new mongoose.Schema(
     certificates: {
       type: [certificateSchema],
       default: [],
+    },
+    // Technicians: the colour of their jobs on the calendar ('' = none picked yet).
+    calendarColor: {
+      type: String,
+      enum: ['', ...TECH_CALENDAR_COLORS],
+      default: '',
     },
   },
   {

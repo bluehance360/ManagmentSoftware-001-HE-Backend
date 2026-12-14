@@ -125,7 +125,7 @@ async function assignedTechsTimeOffError(
 // ── helpers ──────────────────────────────────────────────────────────
 
 const POPULATE_FIELDS = [
-  { path: 'assignedTechnician', select: 'name email' },
+  { path: 'assignedTechnician', select: 'name email calendarColor' },
   { path: 'secondaryAssignedTechnician', select: 'name email' },
   { path: 'createdBy', select: 'name email' },
   { path: 'statusHistory.changedBy', select: 'name email role' },

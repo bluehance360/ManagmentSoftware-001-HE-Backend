@@ -764,7 +764,7 @@ async function listJobTypesWithUsage() {
 }
 
 const JOB_DETAIL_POPULATE = [
-  { path: 'assignedTechnician', select: 'name email certificates' },
+  { path: 'assignedTechnician', select: 'name email certificates calendarColor' },
   { path: 'secondaryAssignedTechnician', select: 'name email certificates' },
   { path: 'createdBy', select: 'name email' },
   { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
@@ -1278,7 +1278,7 @@ router.get('/', async (req, res) => {
     const skip = jobListSkip({ page, limit, offset });
     const [jobs, total] = await Promise.all([
       Job.find(filter)
-        .populate('assignedTechnician', 'name email')
+        .populate('assignedTechnician', 'name email calendarColor')
         .populate('secondaryAssignedTechnician', 'name email')
         .populate('createdBy', 'name email')
         .populate('customer', 'name phone email address firstPageRequired isInternal')
