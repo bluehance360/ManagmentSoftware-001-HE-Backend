@@ -88,6 +88,20 @@ function uploadedDocumentFlags(item, user) {
 }
 
 /**
+ * Why a document can't be marked as site info, or null. Unmarking is always fine. The technician
+ * sees marked files only on a job set to "Attach site info PDF"; typed site info shows instead.
+ */
+function siteInfoMarkError(job, doc, nextValue) {
+  if (!nextValue) return null;
+  if (doc?.officeOnly) return "An office-only document can't be site info";
+  if (doc?.fsrJob) return "A file attached to the FSR can't be site info";
+  if (job?.siteInfoMode !== 'PDF') {
+    return 'This job uses typed site info. Turn on "Attach site info PDF" in Edit job first.';
+  }
+  return null;
+}
+
+/**
  * A response body as a technician may see it: every `documents` list in it, at any depth, without
  * office-only documents (e.g. purchase orders). Mongoose documents are turned into plain JSON first.
  */
@@ -123,6 +137,7 @@ function actorWithRole(user) {
 }
 
 module.exports = {
+  siteInfoMarkError,
   TECH_VISIBLE_STATUSES,
   canAccessJob,
   canDeleteJobDocument,

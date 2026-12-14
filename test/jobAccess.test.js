@@ -5,6 +5,7 @@ const {
   fsrAttachmentsOf,
   withoutOfficeOnlyDocuments,
   uploadedDocumentFlags,
+  siteInfoMarkError,
 } = require('../src/utils/jobAccess');
 
 const admin = { _id: 'a1', role: 'ADMIN' };
@@ -97,4 +98,28 @@ test('uploadedDocumentFlags: an FSR attachment is neither office only nor site i
 test('uploadedDocumentFlags: a plain document keeps its site-info choice', () => {
   assert.deepEqual(uploadedDocumentFlags({ isSiteInfo: true }, admin), { isFsrAttachment: false, officeOnly: false, isSiteInfo: true });
   assert.deepEqual(uploadedDocumentFlags({}, tech), { isFsrAttachment: false, officeOnly: false, isSiteInfo: false });
+});
+
+test('siteInfoMarkError: a file can be marked as site info only on a job set to "Attach site info PDF"', () => {
+  const doc = { _id: 'd1' };
+  assert.equal(siteInfoMarkError({ siteInfoMode: 'PDF' }, doc, true), null);
+  assert.equal(
+    siteInfoMarkError({ siteInfoMode: 'TEXT' }, doc, true),
+    'This job uses typed site info. Turn on "Attach site info PDF" in Edit job first.'
+  );
+  assert.equal(
+    siteInfoMarkError({}, doc, true),
+    'This job uses typed site info. Turn on "Attach site info PDF" in Edit job first.',
+    'no mode = typed text (the default)'
+  );
+});
+
+test('siteInfoMarkError: unmarking is always allowed', () => {
+  assert.equal(siteInfoMarkError({ siteInfoMode: 'TEXT' }, { _id: 'd1' }, false), null);
+  assert.equal(siteInfoMarkError({ siteInfoMode: 'TEXT' }, { officeOnly: true }, false), null);
+});
+
+test("siteInfoMarkError: office-only and FSR files can't be site info", () => {
+  assert.equal(siteInfoMarkError({ siteInfoMode: 'PDF' }, { officeOnly: true }, true), "An office-only document can't be site info");
+  assert.equal(siteInfoMarkError({ siteInfoMode: 'PDF' }, { fsrJob: 'j1' }, true), "A file attached to the FSR can't be site info");
 });

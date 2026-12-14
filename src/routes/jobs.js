@@ -70,6 +70,7 @@ const {
 const {
   canAccessJob,
   actorWithRole,
+  siteInfoMarkError,
   canDeleteJobDocument,
   fsrAttachmentsOf,
   withoutOfficeOnlyDocuments,
@@ -2919,7 +2920,7 @@ router.patch(
 
     try {
       const job = await Job.findById(req.params.id)
-        .select('_id status documents parentJob jobVisitKind')
+        .select('_id status documents parentJob jobVisitKind siteInfoMode')
         .populate('parentJob', '_id');
       if (!job) return res.status(404).json({ success: false, error: 'Job not found' });
       if (!canAccessJob(req.user, job)) {
@@ -2932,14 +2933,8 @@ router.patch(
       if (!doc) return res.status(404).json({ success: false, error: 'Document not found' });
 
       const nextValue = Boolean(req.body.isSiteInfo);
-      if (nextValue && (doc.officeOnly || doc.fsrJob)) {
-        return res.status(400).json({
-          success: false,
-          error: doc.officeOnly
-            ? "An office-only document can't be site info"
-            : "A file attached to the FSR can't be site info",
-        });
-      }
+      const markError = siteInfoMarkError(job, doc, nextValue);
+      if (markError) return res.status(400).json({ success: false, error: markError });
       // Mirror the flag onto the same document across all linked family jobs.
       for (const familyJob of familyJobs) {
         let changed = false;
