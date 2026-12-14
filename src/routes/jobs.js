@@ -13,7 +13,7 @@ const JobService = require('../services/JobService');
 const LinkedJobService = require('../services/LinkedJobService');
 const { leadIdOf, releasesOnSignatureLink, linkedDeleteRefusal } = require('../utils/linkedJobs');
 const Customer = require('../models/Customer');
-const { internalJobsFilter, withCustomerJobsFilter } = require('../utils/internalCustomer');
+const { internalJobsFilter, withCustomerJobsFilter, customerJobsQuery } = require('../utils/internalCustomer');
 const { jobListSort, jobListSkip, withCalendarRange } = require('../utils/jobListQuery');
 const {
   endDateRuleError,
@@ -22,6 +22,7 @@ const {
   endDateChangeMessage,
   isIncomplete,
   INCOMPLETE_DATES_LOCKED_MESSAGE,
+  INCOMPLETE_WORK_STATUSES,
   jobDateSpan,
 } = require('../utils/jobEndDate');
 const TechTimeout = require('../models/TechTimeout');
@@ -75,6 +76,23 @@ const {
   uploadedDocumentFlags,
 } = require('../utils/jobAccess');
 const { getReceiptSummaryForJob, deleteReceiptsForJob } = require('../services/ReceiptService');
+const {
+  normalizeInvoiceNumber,
+  invoiceNumberError,
+  isWaitingForCombinedInvoice,
+  groupInvoices,
+  invoiceSentMessage,
+  invoicePaidMessage,
+} = require('../utils/combinedInvoice');
+
+/** express-validator check for an invoice # (see invoiceNumberError). */
+function invoiceNumberValidator({ required }) {
+  return (value) => {
+    const error = invoiceNumberError(value, { required });
+    if (error) throw new Error(error);
+    return true;
+  };
+}
 
 const router = express.Router();
 
@@ -767,7 +785,7 @@ const JOB_DETAIL_POPULATE = [
   { path: 'assignedTechnician', select: 'name email certificates calendarColor' },
   { path: 'secondaryAssignedTechnician', select: 'name email certificates' },
   { path: 'createdBy', select: 'name email' },
-  { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
+  { path: 'customer', select: 'name phone email address firstPageRequired combinedInvoice isInternal' },
   { path: 'statusHistory.changedBy', select: 'name email role' },
   { path: 'statusHistory.technician', select: 'name email' },
   { path: 'documents.uploadedBy', select: 'name email role' },
@@ -1281,7 +1299,7 @@ router.get('/', async (req, res) => {
         .populate('assignedTechnician', 'name email calendarColor')
         .populate('secondaryAssignedTechnician', 'name email')
         .populate('createdBy', 'name email')
-        .populate('customer', 'name phone email address firstPageRequired isInternal')
+        .populate('customer', 'name phone email address firstPageRequired combinedInvoice isInternal')
         .populate('parentJob', 'title scheduledDate status')
         .sort(jobListSort(sort))
         .skip(skip)
@@ -1340,6 +1358,228 @@ router.get(
         .lean();
       await annotateJobsWithLinkedReturnFlag(jobs);
       return res.json({ success: true, data: jobs.filter((job) => !job.hasLinkedReturnVisit) });
+    } catch (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── Combined invoice (ADMIN, OFFICE_MANAGER) ────────────────────────
+// A customer billed on one combined invoice (e.g. every few months): its finished jobs wait at
+// Completed (or Incomplete with the FSR submitted) until the invoice is sent, then are billed
+// together under its invoice #, and later marked paid together.
+
+/** The customer's jobs ready for its combined invoice, earliest scheduled first. */
+async function combinedInvoiceWaitingJobs(customer) {
+  const jobs = await Job.find({
+    $and: [
+      customerJobsQuery(customer),
+      { status: { $in: [JOB_STATUS.COMPLETED, ...INCOMPLETE_WORK_STATUSES] } },
+    ],
+  })
+    .select('title status scheduledDate endDate completedAt incompleteAt isPastJob parentJob jobVisitKind assignedTechnician')
+    .populate('assignedTechnician', 'name')
+    .sort({ scheduledDate: 1, createdAt: 1 })
+    .lean();
+  await annotateJobsWithLinkedReturnFlag(jobs);
+  await attachFsrSummariesToJobs(jobs);
+  const today = laDateOnly();
+  return jobs.filter((job) => isWaitingForCombinedInvoice(job, today));
+}
+
+/** Bill or pay one job of an invoice as PATCH /:id/status would, Title 24 link rules included. */
+async function moveInvoiceJob(jobId, status, user, { invoiceNumber = '', notes } = {}) {
+  const linkState = await Job.findById(jobId).select('title followsJob followReleasedAt').lean();
+  const linkBlock = await LinkedJobService.followerGuard(linkState);
+  if (linkBlock) return { error: linkBlock };
+  const result = await JobService.transitionStatus(jobId, status, user, notes, { invoiceNumber });
+  if (result.error) return { error: result.error };
+  if (status === JOB_STATUS.BILLED) await LinkedJobService.releaseFollowerOf(result.data);
+  return { data: result.data };
+}
+
+// ── GET /api/jobs/combined-invoices ─ customers with jobs waiting for their invoice ──
+router.get(
+  '/combined-invoices',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  async (req, res) => {
+    try {
+      const customers = await Customer.find({ combinedInvoice: true })
+        .select('name isInternal')
+        .sort({ name: 1 })
+        .lean();
+      const data = [];
+      for (const customer of customers) {
+        const waiting = await combinedInvoiceWaitingJobs(customer);
+        if (!waiting.length) continue;
+        const dates = waiting.map((job) => job.scheduledDate).filter(Boolean);
+        data.push({
+          customer: { _id: customer._id, name: customer.name },
+          waitingCount: waiting.length,
+          oldestScheduledDate: dates.length ? dates[0] : null,
+        });
+      }
+      return res.json({ success: true, data });
+    } catch (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── GET /api/jobs/combined-invoices/:customerId ─ waiting jobs + sent invoices ──
+router.get(
+  '/combined-invoices/:customerId',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [param('customerId').isMongoId().withMessage('Invalid customer ID')],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+    try {
+      const customer = await Customer.findById(req.params.customerId).select('name combinedInvoice isInternal').lean();
+      if (!customer) return res.status(404).json({ success: false, error: 'Customer not found' });
+
+      const [waiting, billedJobs] = await Promise.all([
+        combinedInvoiceWaitingJobs(customer),
+        Job.find({
+          $and: [
+            customerJobsQuery(customer),
+            { invoiceNumber: { $nin: ['', null] } },
+            { status: { $in: [JOB_STATUS.BILLED, JOB_STATUS.PAID, JOB_STATUS.CLOSED] } },
+          ],
+        })
+          .select('title scheduledDate status invoiceNumber billedAt')
+          .lean(),
+      ]);
+      return res.json({ success: true, data: { waiting, invoices: groupInvoices(billedJobs) } });
+    } catch (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── POST /api/jobs/combined-invoices/:customerId/bill ─ invoice sent: bill the picked jobs ──
+router.post(
+  '/combined-invoices/:customerId/bill',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('customerId').isMongoId().withMessage('Invalid customer ID'),
+    body('jobIds').isArray({ min: 1, max: 500 }).withMessage('Pick at least one job'),
+    body('jobIds.*').isMongoId().withMessage('Invalid job ID'),
+    body('invoiceNumber').custom(invoiceNumberValidator({ required: true })),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, error: errors.array()[0].msg, errors: errors.array() });
+    }
+    try {
+      const customer = await Customer.findById(req.params.customerId).select('name combinedInvoice isInternal').lean();
+      if (!customer) return res.status(404).json({ success: false, error: 'Customer not found' });
+      if (!customer.combinedInvoice) {
+        return res.status(400).json({ success: false, error: "This customer isn't set up for a combined invoice" });
+      }
+
+      const invoiceNumber = normalizeInvoiceNumber(req.body.invoiceNumber);
+      const waiting = await combinedInvoiceWaitingJobs(customer);
+      const waitingById = new Map(waiting.map((job) => [String(job._id), job]));
+      const billed = [];
+      const failed = [];
+      for (const jobId of [...new Set(req.body.jobIds.map(String))]) {
+        const job = waitingById.get(jobId);
+        if (!job) {
+          failed.push({ jobId, error: 'No longer waiting for the invoice (already billed, or not ready yet)' });
+          continue;
+        }
+        const result = await moveInvoiceJob(jobId, JOB_STATUS.BILLED, req.user, { invoiceNumber });
+        if (result.error) failed.push({ jobId, title: job.title, error: result.error });
+        else billed.push(jobId);
+      }
+
+      if (!billed.length) {
+        return res.status(400).json({
+          success: false,
+          error: failed[0]?.error || 'No jobs were billed',
+          data: { invoiceNumber, billed, failed },
+        });
+      }
+      createNotification({
+        type: 'JOB_BILLED',
+        message: invoiceSentMessage({
+          customerName: customer.name,
+          invoiceNumber,
+          count: billed.length,
+          actor: actorWithRole(req.user),
+        }),
+        recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
+        excludeUserId: req.user._id,
+      });
+      broadcastJobUpdate();
+      return res.json({ success: true, data: { invoiceNumber, billed, failed } });
+    } catch (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+// ── POST /api/jobs/combined-invoices/:customerId/paid ─ invoice paid: its billed jobs → Paid ──
+router.post(
+  '/combined-invoices/:customerId/paid',
+  authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
+  [
+    param('customerId').isMongoId().withMessage('Invalid customer ID'),
+    body('invoiceNumber').custom(invoiceNumberValidator({ required: true })),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, error: errors.array()[0].msg, errors: errors.array() });
+    }
+    try {
+      const customer = await Customer.findById(req.params.customerId).select('name isInternal').lean();
+      if (!customer) return res.status(404).json({ success: false, error: 'Customer not found' });
+
+      const invoiceNumber = normalizeInvoiceNumber(req.body.invoiceNumber);
+      const jobs = await Job.find({
+        $and: [customerJobsQuery(customer), { invoiceNumber, status: JOB_STATUS.BILLED }],
+      })
+        .select('title')
+        .lean();
+      if (!jobs.length) {
+        return res.status(404).json({ success: false, error: `No unpaid jobs on invoice #${invoiceNumber}` });
+      }
+
+      const paid = [];
+      const failed = [];
+      for (const job of jobs) {
+        const result = await moveInvoiceJob(job._id, JOB_STATUS.PAID, req.user, {
+          notes: `Paid on invoice #${invoiceNumber}`,
+        });
+        if (result.error) failed.push({ jobId: String(job._id), title: job.title, error: result.error });
+        else paid.push(String(job._id));
+      }
+
+      if (!paid.length) {
+        return res.status(400).json({
+          success: false,
+          error: failed[0]?.error || 'No jobs were marked as paid',
+          data: { invoiceNumber, paid, failed },
+        });
+      }
+      createNotification({
+        type: 'JOB_PAID',
+        message: invoicePaidMessage({
+          customerName: customer.name,
+          invoiceNumber,
+          count: paid.length,
+          actor: actorWithRole(req.user),
+        }),
+        recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
+        excludeUserId: req.user._id,
+      });
+      broadcastJobUpdate();
+      return res.json({ success: true, data: { invoiceNumber, paid, failed } });
     } catch (error) {
       return res.status(500).json({ success: false, error: error.message });
     }
@@ -3048,7 +3288,7 @@ router.post(
         { path: 'assignedTechnician', select: 'name email' },
         { path: 'secondaryAssignedTechnician', select: 'name email' },
         { path: 'createdBy', select: 'name email' },
-        { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
+        { path: 'customer', select: 'name phone email address firstPageRequired combinedInvoice isInternal' },
         { path: 'parentJob', select: 'title scheduledDate status' },
       ]);
       const parentFsrDoc = await getFsrDocumentByJobId(parent._id);
@@ -3190,7 +3430,7 @@ router.patch(
       await workflowJob.populate([
         { path: 'assignedTechnician', select: 'name email' },
         { path: 'secondaryAssignedTechnician', select: 'name email' },
-        { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
+        { path: 'customer', select: 'name phone email address firstPageRequired combinedInvoice isInternal' },
       ]);
 
       const nextOur = workflowJob.returnWorkflow?.ourIssue?.techRequestedAdminContact;
@@ -3287,6 +3527,7 @@ router.patch(
       .isIn(Object.values(JOB_STATUS))
       .withMessage(`Status must be one of: ${Object.values(JOB_STATUS).join(', ')}`),
     body('notes').optional().isString(),
+    body('invoiceNumber').optional().custom(invoiceNumberValidator({ required: false })),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -3295,6 +3536,7 @@ router.patch(
     }
 
     try {
+      const invoiceNumber = normalizeInvoiceNumber(req.body.invoiceNumber);
       // A Title 24 job waiting on its programming job: can't be started, and only moves with that job.
       const linkState = await Job.findById(req.params.id).select('title followsJob followReleasedAt').lean();
       const linkBlock =
@@ -3309,7 +3551,8 @@ router.patch(
         req.params.id,
         req.body.status,
         req.user,
-        req.body.notes
+        req.body.notes,
+        { invoiceNumber }
       );
 
       if (result.error) {
@@ -3332,7 +3575,7 @@ router.patch(
         ASSIGNED: `Job "${job.title}" has been assigned`,
         IN_PROGRESS: `Job "${job.title}" is now in progress`,
         COMPLETED: `Job "${job.title}" has been completed`,
-        BILLED: `Job "${job.title}" has been billed`,
+        BILLED: `Job "${job.title}" has been billed${job.invoiceNumber ? ` on invoice #${job.invoiceNumber}` : ''}`,
         PAID: `Job "${job.title}" has been marked as paid`,
         CLOSED: `Job "${job.title}" has been closed`,
       };

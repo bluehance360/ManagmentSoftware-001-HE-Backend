@@ -31,6 +31,7 @@ const {
   jobDateSpan,
   timeOffReason,
 } = require('../utils/jobEndDate');
+const { billedOnInvoiceNote } = require('../utils/combinedInvoice');
 
 /**
  * Look up the JobType doc matching a job's stored jobType name (case-insensitive).
@@ -131,7 +132,7 @@ const POPULATE_FIELDS = [
   { path: 'statusHistory.changedBy', select: 'name email role' },
   { path: 'statusHistory.technician', select: 'name email' },
   { path: 'documents.uploadedBy', select: 'name email role' },
-  { path: 'customer', select: 'name phone email address firstPageRequired isInternal' },
+  { path: 'customer', select: 'name phone email address firstPageRequired combinedInvoice isInternal' },
   {
     path: 'parentJob',
     select: 'title scheduledDate status assignedTechnician secondaryAssignedTechnician',
@@ -252,7 +253,10 @@ async function createJob(data, userId) {
  * match, findOneAndUpdate returns null, and we know there was a
  * race / stale read.
  */
-async function transitionStatus(jobId, newStatus, user, notes) {
+/**
+ * `invoiceNumber` (normalized) is recorded when billing; its note goes in the status history.
+ */
+async function transitionStatus(jobId, newStatus, user, notes, { invoiceNumber = '' } = {}) {
   // 1) Read current job to validate business rules
   const job = await Job.findById(jobId);
   if (!job) return { error: 'Job not found', status: 404 };
@@ -327,7 +331,11 @@ async function transitionStatus(jobId, newStatus, user, notes) {
   // 4) Build atomic update
   const $set = { status: newStatus };
   if (newStatus === JOB_STATUS.COMPLETED) $set.completedAt = new Date();
-  if (newStatus === JOB_STATUS.BILLED) $set.billedAt = new Date();
+  const billedInvoiceNumber = newStatus === JOB_STATUS.BILLED ? invoiceNumber : '';
+  if (newStatus === JOB_STATUS.BILLED) {
+    $set.billedAt = new Date();
+    $set.invoiceNumber = billedInvoiceNumber;
+  }
   // Billed late: record it as Incomplete for good (the scheduler may not have yet).
   if (billingIncomplete && !job.incompleteAt) $set.incompleteAt = new Date();
 
@@ -338,7 +346,7 @@ async function transitionStatus(jobId, newStatus, user, notes) {
     changedBy: user._id,
     changedAt: new Date(),
     notes:
-      (typeof notes === 'string' && notes.trim()) ||
+      billedOnInvoiceNote(billedInvoiceNumber, notes) ||
       `Status changed from ${currentStatus} to ${newStatus}`,
   };
 
@@ -604,7 +612,10 @@ async function revertStatus(jobId, user) {
   }
   // Clear timestamp fields when stepping back past them
   if (job.status === JOB_STATUS.COMPLETED) $set.completedAt = null;
-  if (job.status === JOB_STATUS.BILLED)    $set.billedAt    = null;
+  if (job.status === JOB_STATUS.BILLED) {
+    $set.billedAt = null;
+    $set.invoiceNumber = '';
+  }
 
   const historyEntry = {
     _id: new mongoose.Types.ObjectId(),

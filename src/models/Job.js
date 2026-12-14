@@ -310,6 +310,12 @@ const jobSchema = new mongoose.Schema(
     billedAt: {
       type: Date,
     },
+    /** The invoice this job was billed on (required on a customer's combined invoice). Cleared by Undo. */
+    invoiceNumber: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     notes: {
       type: String,
       trim: true,

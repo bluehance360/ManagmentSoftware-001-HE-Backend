@@ -35,6 +35,11 @@ const customerSchema = new mongoose.Schema(
       enum: Object.values(FSR_TEMPLATE),
       default: FSR_TEMPLATE.STANDARD,
     },
+    /** Jobs wait at Completed and are billed together on one invoice (e.g. every few months). */
+    combinedInvoice: {
+      type: Boolean,
+      default: false,
+    },
     /** Hosanna Electric itself, for jobs it does for its own business. Set only by the setup script. */
     isInternal: {
       type: Boolean,

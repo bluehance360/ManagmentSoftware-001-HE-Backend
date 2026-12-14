@@ -31,7 +31,7 @@ router.get(
     try {
       const customers = await Customer.find()
         .sort({ name: 1 })
-        .select('name phone email address firstPageRequired fsrTemplate isInternal');
+        .select('name phone email address firstPageRequired combinedInvoice fsrTemplate isInternal');
       res.json({ success: true, data: customers });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
@@ -116,6 +116,7 @@ router.put(
     body('email').optional({ checkFalsy: true }).isEmail().withMessage('Invalid email').normalizeEmail(),
     body('address').optional().trim(),
     body('firstPageRequired').optional().isBoolean().withMessage('firstPageRequired must be true or false'),
+    body('combinedInvoice').optional().isBoolean().withMessage('combinedInvoice must be true or false'),
     body('fsrTemplate').optional().custom(fsrTemplateValidator),
   ],
   async (req, res) => {
@@ -126,7 +127,7 @@ router.put(
 
     try {
       const update = {};
-      for (const key of ['name', 'phone', 'email', 'address', 'firstPageRequired', 'fsrTemplate']) {
+      for (const key of ['name', 'phone', 'email', 'address', 'firstPageRequired', 'combinedInvoice', 'fsrTemplate']) {
         if (req.body[key] !== undefined) update[key] = req.body[key];
       }
 
