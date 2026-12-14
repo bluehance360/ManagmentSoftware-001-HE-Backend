@@ -49,6 +49,33 @@ function canAccessJob(user, job) {
   return false;
 }
 
+/**
+ * Whether this user may delete a job document. A file attached to an FSR (`fsrJob`) can be removed
+ * only by an admin or office manager (technicians attach those but can't remove them); any other
+ * document only by whoever uploaded it.
+ */
+function canDeleteJobDocument(user, doc) {
+  if (doc?.fsrJob) return [ROLES.ADMIN, ROLES.OFFICE_MANAGER].includes(user.role);
+  const uploadedById = doc?.uploadedBy?._id || doc?.uploadedBy;
+  return Boolean(uploadedById) && String(uploadedById) === String(user._id);
+}
+
+/** The files attached to a job's FSR (`fsrJob` is this job), newest first, as the FSR view lists them. */
+function fsrAttachmentsOf(documents, jobId) {
+  return (documents || [])
+    .filter((doc) => doc?.fsrJob && String(doc.fsrJob) === String(jobId))
+    .map((doc) => ({
+      _id: doc._id,
+      fileName: doc.fileName,
+      contentType: doc.contentType,
+      size: doc.size,
+      note: doc.note || '',
+      uploadedBy: doc.uploadedBy || null,
+      uploadedAt: doc.uploadedAt || null,
+    }))
+    .sort((a, b) => new Date(b.uploadedAt || 0) - new Date(a.uploadedAt || 0));
+}
+
 function formatRoleLabel(role) {
   if (!role) return 'User';
   if (role === ROLES.OFFICE_MANAGER) return 'Office Manager';
@@ -63,6 +90,8 @@ function actorWithRole(user) {
 module.exports = {
   TECH_VISIBLE_STATUSES,
   canAccessJob,
+  canDeleteJobDocument,
+  fsrAttachmentsOf,
   formatRoleLabel,
   actorWithRole,
 };

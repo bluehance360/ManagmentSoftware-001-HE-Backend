@@ -72,6 +72,12 @@ const documentSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    /** Set when the file is attached to an FSR (e.g. the LMCS file): the job whose FSR it belongs to. */
+    fsrJob: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Job',
+      default: null,
+    },
     uploadedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

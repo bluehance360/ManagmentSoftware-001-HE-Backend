@@ -59,6 +59,21 @@ function mimeFromName(name = '') {
   return MIME_BY_EXT[ext] || '';
 }
 
+/**
+ * How a download link serves a file. Uploads can be any file type (e.g. an LMCS file), so only types
+ * that are safe to show open in the browser (PDF, pictures except SVG, plain text, XML); the rest download.
+ */
+function contentDispositionFor(fileName, contentType) {
+  const type = String(contentType || '').split(';')[0].trim().toLowerCase();
+  const opensInBrowser =
+    type === 'application/pdf' ||
+    (type.startsWith('image/') && type !== 'image/svg+xml') ||
+    type === 'text/plain' ||
+    type === 'application/xml' ||
+    type === 'text/xml';
+  return `${opensInBrowser ? 'inline' : 'attachment'}; filename="${sanitizeFileName(fileName)}"`;
+}
+
 function buildDocumentKey(jobId, originalName) {
   const safeName = sanitizeFileName(originalName);
   const stamp = Date.now();
@@ -100,7 +115,7 @@ async function getDownloadUrl({ key, fileName, contentType, expiresIn = 900 }) {
   const command = new GetObjectCommand({
     Bucket: BUCKET,
     Key: key,
-    ResponseContentDisposition: `inline; filename="${sanitizeFileName(fileName)}"`,
+    ResponseContentDisposition: contentDispositionFor(fileName, resolvedType),
     ...(resolvedType ? { ResponseContentType: resolvedType } : {}),
   });
   return getSignedUrl(s3, command, { expiresIn });
@@ -163,6 +178,7 @@ async function deleteFsrFolder(jobId) {
 
 module.exports = {
   sanitizeFileName,
+  contentDispositionFor,
   buildDocumentKey,
   buildFsrAssetKey,
   buildReceiptKey,

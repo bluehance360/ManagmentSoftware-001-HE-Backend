@@ -66,7 +66,7 @@ const {
   cancelPendingSignatureRequest,
   cancelPendingSignatureRequestsForFsr,
 } = require('../services/FsrSignatureRequestService');
-const { canAccessJob, actorWithRole } = require('../utils/jobAccess');
+const { canAccessJob, actorWithRole, canDeleteJobDocument, fsrAttachmentsOf } = require('../utils/jobAccess');
 const { getReceiptSummaryForJob, deleteReceiptsForJob } = require('../services/ReceiptService');
 
 const router = express.Router();
@@ -653,6 +653,12 @@ async function buildFsrResponseData(job, fsrDoc) {
     secondaryAssignedTechnician: job.secondaryAssignedTechnician || null,
     status: job.status,
   };
+  // Files attached to this FSR from the job's Documents tab (e.g. the LMCS file).
+  const withDocuments = await Job.findById(job._id)
+    .select('documents')
+    .populate('documents.uploadedBy', 'name role')
+    .lean();
+  data.attachments = fsrAttachmentsOf(withDocuments?.documents, job._id);
 
   return data;
 }
@@ -1002,9 +1008,23 @@ function cloneDocumentEntries(entries) {
       size: Number(doc.size) || 0,
       note: normalizeDocNote(doc.note),
       isSiteInfo: Boolean(doc.isSiteInfo),
+      fsrJob: doc.fsrJob || null,
       uploadedBy: doc.uploadedBy?._id || doc.uploadedBy,
       uploadedAt: doc.uploadedAt ? new Date(doc.uploadedAt) : new Date(),
     }));
+}
+
+/**
+ * Why this user can't attach files to the job's FSR, or null.
+ * The office can any time; the assigned technician once the FSR is open to them.
+ */
+async function fsrAttachmentRefusal(user, job) {
+  const fsrDoc = await getFsrDocumentByJobId(job._id);
+  if (!fsrDoc) return { status: 400, error: 'This job has no FSR to attach files to' };
+  if (!canUserOpenVisibleFsr(user, job, fsrDoc)) {
+    return { status: 403, error: 'You can attach files once the FSR is open to you' };
+  }
+  return null;
 }
 
 function mergeStatusHistoryEntries(...groups) {
@@ -2359,6 +2379,7 @@ router.post(
     body('files.*.size').optional().isInt({ min: 0 }).withMessage('file size must be >= 0'),
     body('files.*.note').optional().isString().withMessage('file note must be a string'),
     body('files.*.isSiteInfo').optional().isBoolean().withMessage('isSiteInfo must be a boolean'),
+    body('files.*.isFsrAttachment').optional().isBoolean().withMessage('isFsrAttachment must be a boolean').toBoolean(),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -2377,16 +2398,9 @@ router.post(
 
       const files = req.body.files.slice(0, 10);
 
-      const ALLOWED_EXT = new Set(['pdf', 'doc', 'docx', 'txt', 'xml']);
-      const invalid = files.find((f) => {
-        const ext = (f.name || '').split('.').pop().toLowerCase();
-        return !ALLOWED_EXT.has(ext);
-      });
-      if (invalid) {
-        return res.status(400).json({
-          success: false,
-          error: `File type not allowed: "${invalid.name}". Accepted: PDF, DOC, DOCX, TXT, XML`,
-        });
+      if (files.some((file) => file.isFsrAttachment === true)) {
+        const refusal = await fsrAttachmentRefusal(req.user, job);
+        if (refusal) return res.status(refusal.status).json({ success: false, error: refusal.error });
       }
 
       const uploads = await Promise.all(
@@ -2400,7 +2414,8 @@ router.post(
             contentType,
             size: Number(file.size) || 0,
             note: normalizeDocNote(file.note),
-            isSiteInfo: Boolean(file.isSiteInfo),
+            isSiteInfo: file.isFsrAttachment === true ? false : Boolean(file.isSiteInfo),
+            isFsrAttachment: file.isFsrAttachment === true,
             presignedUrl,
             expiresIn: 300,
           };
@@ -2424,6 +2439,7 @@ router.post(
     body('documents.*.fileName').notEmpty().withMessage('document fileName is required'),
     body('documents.*.note').optional().isString().withMessage('document note must be a string'),
     body('documents.*.isSiteInfo').optional().isBoolean().withMessage('isSiteInfo must be a boolean'),
+    body('documents.*.isFsrAttachment').optional().isBoolean().withMessage('isFsrAttachment must be a boolean').toBoolean(),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -2445,12 +2461,19 @@ router.post(
       const incoming = req.body.documents.slice(0, 10);
       const createdDocs = [];
 
+      const attachingToFsr = incoming.some((item) => item.isFsrAttachment === true);
+      if (attachingToFsr) {
+        const refusal = await fsrAttachmentRefusal(req.user, job);
+        if (refusal) return res.status(refusal.status).json({ success: false, error: refusal.error });
+      }
+
       for (const item of incoming) {
         if (!item.key.startsWith(`jobs/${job._id}/documents/`)) {
           return res.status(400).json({ success: false, error: 'Invalid document key for this job' });
         }
 
         const meta = await headObject(item.key);
+        const isFsrAttachment = item.isFsrAttachment === true;
         createdDocs.push({
           _id: new mongoose.Types.ObjectId(),
           key: item.key,
@@ -2458,7 +2481,8 @@ router.post(
           contentType: meta.ContentType || 'application/octet-stream',
           size: Number(meta.ContentLength) || 0,
           note: normalizeDocNote(item.note),
-          isSiteInfo: Boolean(item.isSiteInfo),
+          isSiteInfo: isFsrAttachment ? false : Boolean(item.isSiteInfo),
+          fsrJob: isFsrAttachment ? job._id : null,
           uploadedBy: req.user._id,
           uploadedAt: new Date(),
         });
@@ -2480,9 +2504,10 @@ router.post(
       const latestKeys = new Set(createdDocs.map((doc) => doc.key));
       const latest = (requestFamilyJob.documents || []).filter((doc) => latestKeys.has(doc.key));
       const firstFile = latest[0]?.fileName || 'document';
+      const target = attachingToFsr ? `the FSR of job "${job.title}"` : `job "${job.title}"`;
       const message = latest.length === 1
-        ? `${actorWithRole(req.user)} uploaded "${firstFile}" to job "${job.title}"`
-        : `${actorWithRole(req.user)} uploaded ${latest.length} documents to job "${job.title}"`;
+        ? `${actorWithRole(req.user)} uploaded "${firstFile}" to ${target}`
+        : `${actorWithRole(req.user)} uploaded ${latest.length} documents to ${target}`;
 
       const recipientIds = [];
       if (job.assignedTechnician?._id) recipientIds.push(job.assignedTechnician._id);
@@ -2562,10 +2587,12 @@ router.delete('/:id/documents/:docId', async (req, res) => {
     const doc = match?.doc;
     if (!doc) return res.status(404).json({ success: false, error: 'Document not found' });
 
-    // Only the uploader can delete their own documents
-    const uploadedById = doc.uploadedBy?._id || doc.uploadedBy;
-    if (!uploadedById || uploadedById.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ success: false, error: 'You can only delete documents you uploaded' });
+    // FSR attachments: only the office removes them. Other documents: only whoever uploaded them.
+    if (!canDeleteJobDocument(req.user, doc)) {
+      const error = doc.fsrJob
+        ? 'Only an admin or office manager can remove files attached to the FSR'
+        : 'You can only delete documents you uploaded';
+      return res.status(403).json({ success: false, error });
     }
 
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
