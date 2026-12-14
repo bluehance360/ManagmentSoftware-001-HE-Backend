@@ -1,13 +1,13 @@
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+/**
+ * The date (YYYY-MM-DD) in Los Angeles, where the jobs are: today when called without a value.
+ * Not the server's own clock: the server runs in UTC, which is already tomorrow from 4–5 PM there.
+ */
 function toLocalDateOnly(value = new Date()) {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return null;
-
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return laDateOnly(date);
 }
 
 function normalizeDateOnly(value) {

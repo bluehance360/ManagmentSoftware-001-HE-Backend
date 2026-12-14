@@ -7,8 +7,13 @@ test('endDateRuleError: no end date is always fine', () => {
   assert.equal(E.endDateRuleError({ endDate: '', isPastJob: true }), null);
 });
 
-test('endDateRuleError: not on past jobs', () => {
-  assert.equal(E.endDateRuleError({ endDate: '2026-12-12', isPastJob: true }), "Past jobs don't have an end date");
+test("endDateRuleError: a past job's end date is the day it was completed", () => {
+  const pastJob = (over) => E.endDateRuleError({ scheduledDate: '2026-12-08', today: '2026-12-14', isPastJob: true, ...over });
+  assert.equal(pastJob({ endDate: '2026-12-11' }), null);
+  assert.equal(pastJob({ endDate: '2026-12-14' }), null, 'completed today is fine');
+  assert.equal(pastJob({ endDate: '2026-12-08' }), null, 'same day as the start is fine');
+  assert.equal(pastJob({ endDate: '2026-12-07' }), "Completion date can't be before the start date");
+  assert.equal(pastJob({ endDate: '2026-12-15' }), 'Completion date cannot be in the future');
 });
 
 test('endDateRuleError: not before the scheduled date (same day is fine)', () => {
@@ -28,6 +33,38 @@ test('endDateRuleError: not in the past when today is given (today is fine)', ()
   assert.equal(E.endDateRuleError({ endDate: '2026-12-10', scheduledDate: '2026-12-01', today: '2026-12-10' }), null);
   // No today → an end date already in the past is kept (e.g. editing other fields).
   assert.equal(E.endDateRuleError({ endDate: '2026-12-09', scheduledDate: '2026-12-01' }), null);
+});
+
+const SCHEDULED_IN_PAST =
+  'Scheduled date cannot be in the past. If the work has already started, set an end date of today or later.';
+
+test('scheduledDateRuleError: a job can be scheduled today or later', () => {
+  const rule = (scheduledDate) => E.scheduledDateRuleError({ scheduledDate, today: '2026-12-11' });
+  assert.equal(rule('2026-12-11'), null);
+  assert.equal(rule('2026-12-20'), null);
+  assert.equal(rule('2026-12-10'), SCHEDULED_IN_PAST);
+});
+
+test('scheduledDateRuleError: a job that already started may start in the past when it ends today or later', () => {
+  const rule = (endDate) => E.scheduledDateRuleError({ scheduledDate: '2026-12-08', endDate, today: '2026-12-11' });
+  assert.equal(rule('2026-12-11'), null, 'General Dynamics: worked 12/8–12/11, entered on 12/11');
+  assert.equal(rule('2026-12-15'), null);
+  assert.equal(rule('2026-12-10'), SCHEDULED_IN_PAST, 'ended before today: not a live job');
+  assert.equal(rule(''), SCHEDULED_IN_PAST);
+});
+
+test("scheduledDateRuleError: a past job's dates can't be in the future", () => {
+  const rule = (scheduledDate, endDate) =>
+    E.scheduledDateRuleError({ scheduledDate, endDate, today: '2026-12-14', isPastJob: true });
+  assert.equal(rule('2026-12-08'), null);
+  assert.equal(rule('2026-12-14'), null);
+  assert.equal(rule('2026-12-08', '2026-12-11'), null);
+  assert.equal(rule('2026-12-15'), 'Completion date cannot be in the future', 'one-day job: its date is the completion date');
+  assert.equal(rule('2026-12-15', '2026-12-16'), 'Start date cannot be in the future');
+});
+
+test('scheduledDateRuleError: nothing to check without a scheduled date', () => {
+  assert.equal(E.scheduledDateRuleError({ scheduledDate: null, today: '2026-12-11' }), null);
 });
 
 test('endDateChanged compares dates, treating empty values alike', () => {

@@ -171,13 +171,14 @@ function validateTransition(currentStatus, newStatus, role) {
  */
 async function createJob(data, userId) {
   const normalizedScheduledDate = normalizeDateOnly(data.scheduledDate);
+  const normalizedEndDate = normalizeDateOnly(data.endDate);
   const isPastJob = data.isPastJob === true;
   const jobData = {
     title: data.title,
     description: data.description,
     scheduledDate: normalizedScheduledDate,
-    // Optional; past jobs never have one.
-    endDate: (!isPastJob && normalizeDateOnly(data.endDate)) || undefined,
+    // Optional. On a past job that took several days, the day it was completed.
+    endDate: normalizedEndDate || undefined,
     jobType: typeof data.jobType === 'string' ? data.jobType.trim() : undefined,
     programmingSubtype:
       typeof data.programmingSubtype === 'string'
@@ -219,19 +220,21 @@ async function createJob(data, userId) {
   if (data.address) jobData.address = data.address;
 
   // Past job: recorded after the fact, so it skips the pipeline and lands on COMPLETED.
-  // The history entry keeps the real entry time; completedAt carries the backdated day.
+  // The history entry keeps the real entry time; completedAt carries the backdated day:
+  // its last day (the end date, else its only date).
   if (isPastJob) {
+    const completedOn = jobDateSpan(normalizedScheduledDate, normalizedEndDate)?.to;
     jobData.isPastJob = true;
     jobData.status = JOB_STATUS.COMPLETED;
     jobData.assignedTechnician = data.technicianId;
-    jobData.completedAt = dateOnlyToLocalNoon(normalizedScheduledDate);
+    jobData.completedAt = dateOnlyToLocalNoon(completedOn);
     jobData.statusHistory = [
       {
         fromStatus: null,
         toStatus: JOB_STATUS.COMPLETED,
         changedBy: userId,
         technician: data.technicianId,
-        notes: `Recorded as past job - completed on ${formatDateOnly(normalizedScheduledDate)}`,
+        notes: `Recorded as past job - completed on ${formatDateOnly(completedOn)}`,
       },
     ];
   }
@@ -522,7 +525,7 @@ async function assignTechnician(
 /**
  * Update non-status fields on a job.
  */
-async function updateJobDetails(jobId, data, { isPastJob = false } = {}) {
+async function updateJobDetails(jobId, data, { isPastJob = false, completedOn = null } = {}) {
   // Strip status-related fields - never allow status changes through this path
   const {
     status,
@@ -535,10 +538,10 @@ async function updateJobDetails(jobId, data, { isPastJob = false } = {}) {
   } = data;
   if (safeData.scheduledDate !== undefined) {
     safeData.scheduledDate = normalizeDateOnly(safeData.scheduledDate);
-    // A past job's scheduled date is its completion date - keep them in sync.
-    if (isPastJob && safeData.scheduledDate) {
-      safeData.completedAt = dateOnlyToLocalNoon(safeData.scheduledDate);
-    }
+  }
+  // A past job was completed on its last day (`completedOn`): keep completedAt in sync with its dates.
+  if (isPastJob && completedOn) {
+    safeData.completedAt = dateOnlyToLocalNoon(completedOn);
   }
   if (safeData.endDate !== undefined) {
     safeData.endDate = normalizeDateOnly(safeData.endDate); // '' / null → null clears it

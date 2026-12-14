@@ -17,10 +17,12 @@ const { internalJobsFilter, withCustomerJobsFilter } = require('../utils/interna
 const { jobListSort, jobListSkip, withCalendarRange } = require('../utils/jobListQuery');
 const {
   endDateRuleError,
+  scheduledDateRuleError,
   endDateChanged,
   endDateChangeMessage,
   isIncomplete,
   INCOMPLETE_DATES_LOCKED_MESSAGE,
+  jobDateSpan,
 } = require('../utils/jobEndDate');
 const TechTimeout = require('../models/TechTimeout');
 const { createNotification } = require('../services/NotificationService');
@@ -791,16 +793,15 @@ function validateDateOnlyFormat(value) {
   return true;
 }
 
-/** Regular jobs can't be scheduled in the past; past jobs can't be completed in the future. */
-function jobDateRuleError(dateOnly, isPastJob) {
-  const today = toLocalDateOnly();
-  if (isPastJob) return dateOnly > today ? 'Completion date cannot be in the future' : null;
-  return dateOnly < today ? 'Scheduled date cannot be in the past' : null;
-}
-
+/** Regular jobs can't start in the past unless they end today or later; past jobs can't be in the future. */
 function validateCreateJobDate(value, { req }) {
   validateDateOnlyFormat(value);
-  const error = jobDateRuleError(normalizeDateOnly(value), isPastJobFlag(req.body.isPastJob));
+  const error = scheduledDateRuleError({
+    scheduledDate: normalizeDateOnly(value),
+    endDate: normalizeDateOnly(req.body.endDate),
+    today: toLocalDateOnly(),
+    isPastJob: isPastJobFlag(req.body.isPastJob),
+  });
   if (error) throw new Error(error);
   return true;
 }
@@ -1707,6 +1708,7 @@ router.post(
       const endDateError = endDateRuleError({
         endDate: normalizeDateOnly(req.body.endDate),
         scheduledDate: normalizeDateOnly(req.body.scheduledDate),
+        today: toLocalDateOnly(),
         isPastJob: req.body.isPastJob,
       });
       if (endDateError) {
@@ -1750,7 +1752,7 @@ router.post(
       createNotification({
         type: 'JOB_CREATED',
         message: job.isPastJob
-          ? `Past job recorded by ${actorWithRole(req.user)}: "${job.title}" for ${customer.name} (completed ${formatDateOnly(job.scheduledDate)})`
+          ? `Past job recorded by ${actorWithRole(req.user)}: "${job.title}" for ${customer.name} (completed ${formatDateOnly(jobDateSpan(job.scheduledDate, job.endDate)?.to)})`
           : `New job created by ${actorWithRole(req.user)}: "${job.title}" for ${customer.name}${follower ? ' (with its Title 24 job)' : ''}`,
         jobId: job._id,
         recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
@@ -4334,39 +4336,35 @@ router.put(
         return res.status(400).json({ success: false, error: 'Billed jobs cannot be edited' });
       }
 
-      if (req.body.scheduledDate !== undefined) {
-        const dateError = jobDateRuleError(
-          normalizeDateOnly(req.body.scheduledDate),
-          Boolean(existingJob.isPastJob)
-        );
-        if (dateError) {
-          return res.status(400).json({ success: false, error: dateError });
-        }
-      }
-
-      // End date: checked against the new (or current) scheduled date; a changed one can't be in the past.
+      // Dates: each is checked against the other's new (or current) value. A moved scheduled date
+      // can't be in the past unless the job ends today or later; a changed end date can't be in
+      // the past. A past job's dates can't be in the future.
+      const isPastJob = Boolean(existingJob.isPastJob);
       const endDateSent = req.body.endDate !== undefined;
       if (endDateSent) req.body.endDate = normalizeDateOnly(req.body.endDate);
       const nextEndDate = endDateSent ? req.body.endDate : existingJob.endDate;
       const endDateIsChanging = endDateSent && endDateChanged(existingJob.endDate, nextEndDate);
-      // Incomplete for good: its dates lock (moving them can't undo a late job).
+      const nextScheduledDate =
+        req.body.scheduledDate !== undefined ? normalizeDateOnly(req.body.scheduledDate) : existingJob.scheduledDate;
       const scheduledDateIsChanging =
-        req.body.scheduledDate !== undefined &&
-        normalizeDateOnly(req.body.scheduledDate) !== existingJob.scheduledDate;
+        req.body.scheduledDate !== undefined && nextScheduledDate !== existingJob.scheduledDate;
+      // Incomplete for good: its dates lock (moving them can't undo a late job).
       if ((endDateIsChanging || scheduledDateIsChanging) && isIncomplete(existingJob, laDateOnly())) {
         return res.status(400).json({ success: false, error: INCOMPLETE_DATES_LOCKED_MESSAGE });
       }
-      if (endDateSent || req.body.scheduledDate !== undefined) {
-        const endDateError = endDateRuleError({
-          endDate: nextEndDate,
-          scheduledDate:
-            req.body.scheduledDate !== undefined ? normalizeDateOnly(req.body.scheduledDate) : existingJob.scheduledDate,
-          today: endDateIsChanging ? toLocalDateOnly() : null,
-          isPastJob: endDateIsChanging && Boolean(existingJob.isPastJob),
-        });
-        if (endDateError) {
-          return res.status(400).json({ success: false, error: endDateError });
-        }
+      const today = toLocalDateOnly();
+      const dateError =
+        (scheduledDateIsChanging &&
+          scheduledDateRuleError({ scheduledDate: nextScheduledDate, endDate: nextEndDate, today, isPastJob })) ||
+        ((endDateSent || req.body.scheduledDate !== undefined) &&
+          endDateRuleError({
+            endDate: nextEndDate,
+            scheduledDate: nextScheduledDate,
+            today: endDateIsChanging ? today : null,
+            isPastJob,
+          }));
+      if (dateError) {
+        return res.status(400).json({ success: false, error: dateError });
       }
       // New dates can't land on the assigned techs' approved time-off (any day, scheduled through end date).
       if (
@@ -4423,7 +4421,9 @@ router.put(
       }
 
       const result = await JobService.updateJobDetails(req.params.id, req.body, {
-        isPastJob: Boolean(existingJob.isPastJob),
+        isPastJob,
+        // A past job was completed on its last day: its end date, else its only date.
+        completedOn: jobDateSpan(nextScheduledDate, nextEndDate)?.to,
       });
       if (result.error) {
         return res.status(result.status).json({ success: false, error: result.error });

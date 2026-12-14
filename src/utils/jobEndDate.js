@@ -8,14 +8,35 @@ const NOT_DONE_STATUSES = ['TENTATIVE', 'CONFIRMED', 'ASSIGNED', 'IN_PROGRESS'];
 
 /**
  * Why this end date can't be saved, or null. All dates are YYYY-MM-DD.
- * Pass `today` when the end date is being set or changed: a new end date can't be in the past.
+ * A past job's end date is the day it was completed (its scheduled date is then the start).
+ * Pass `today` when the end date is being set or changed: a new end date can't be in the past
+ * (a past job's: can't be in the future).
  */
 function endDateRuleError({ endDate, scheduledDate, today, isPastJob } = {}) {
   if (!endDate) return null;
-  if (isPastJob) return "Past jobs don't have an end date";
+  if (isPastJob) {
+    if (scheduledDate && endDate < scheduledDate) return "Completion date can't be before the start date";
+    if (today && endDate > today) return 'Completion date cannot be in the future';
+    return null;
+  }
   if (scheduledDate && endDate < scheduledDate) return "End date can't be before the scheduled date";
   if (today && endDate < today) return 'End date cannot be in the past';
   return null;
+}
+
+/**
+ * Why this scheduled (start) date can't be saved, or null. All dates are YYYY-MM-DD.
+ * A job can't be scheduled in the past, unless it has already started and ends today or later.
+ * A past job's dates can't be in the future: without an end date, its date is the completion date.
+ */
+function scheduledDateRuleError({ scheduledDate, endDate, today, isPastJob } = {}) {
+  if (!scheduledDate || !today) return null;
+  if (isPastJob) {
+    if (scheduledDate <= today) return null;
+    return endDate ? 'Start date cannot be in the future' : 'Completion date cannot be in the future';
+  }
+  if (scheduledDate >= today || (endDate && endDate >= today)) return null;
+  return 'Scheduled date cannot be in the past. If the work has already started, set an end date of today or later.';
 }
 
 function endDateChanged(before, after) {
@@ -128,6 +149,7 @@ function timeOffReason(timeout, span, fallback = 'Currently on time-off / leave'
 module.exports = {
   NOT_DONE_STATUSES,
   endDateRuleError,
+  scheduledDateRuleError,
   endDateChanged,
   isPastEndDate,
   nextDateOnly,
