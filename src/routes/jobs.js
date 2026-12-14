@@ -66,7 +66,14 @@ const {
   cancelPendingSignatureRequest,
   cancelPendingSignatureRequestsForFsr,
 } = require('../services/FsrSignatureRequestService');
-const { canAccessJob, actorWithRole, canDeleteJobDocument, fsrAttachmentsOf } = require('../utils/jobAccess');
+const {
+  canAccessJob,
+  actorWithRole,
+  canDeleteJobDocument,
+  fsrAttachmentsOf,
+  withoutOfficeOnlyDocuments,
+  uploadedDocumentFlags,
+} = require('../utils/jobAccess');
 const { getReceiptSummaryForJob, deleteReceiptsForJob } = require('../services/ReceiptService');
 
 const router = express.Router();
@@ -1008,6 +1015,7 @@ function cloneDocumentEntries(entries) {
       size: Number(doc.size) || 0,
       note: normalizeDocNote(doc.note),
       isSiteInfo: Boolean(doc.isSiteInfo),
+      officeOnly: Boolean(doc.officeOnly),
       fsrJob: doc.fsrJob || null,
       uploadedBy: doc.uploadedBy?._id || doc.uploadedBy,
       uploadedAt: doc.uploadedAt ? new Date(doc.uploadedAt) : new Date(),
@@ -1156,6 +1164,14 @@ function canSubmitIncompleteReturnRequest(user, parentJob) {
 const INCOMPLETE_RETURN_REASON_TYPES = ['MANUFACTURER', 'OUR_ISSUE'];
 
 router.use(authenticate);
+
+// Technicians never receive office-only documents (e.g. purchase orders), whichever route answers.
+router.use((req, res, next) => {
+  if (req.user?.role !== ROLES.TECHNICIAN) return next();
+  const send = res.json.bind(res);
+  res.json = (body) => send(withoutOfficeOnlyDocuments(body));
+  return next();
+});
 
 // ── GET /api/jobs ────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
@@ -2380,6 +2396,7 @@ router.post(
     body('files.*.note').optional().isString().withMessage('file note must be a string'),
     body('files.*.isSiteInfo').optional().isBoolean().withMessage('isSiteInfo must be a boolean'),
     body('files.*.isFsrAttachment').optional().isBoolean().withMessage('isFsrAttachment must be a boolean').toBoolean(),
+    body('files.*.officeOnly').optional().isBoolean().withMessage('officeOnly must be a boolean').toBoolean(),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -2405,6 +2422,7 @@ router.post(
 
       const uploads = await Promise.all(
         files.map(async (file) => {
+          const flags = uploadedDocumentFlags(file, req.user);
           const key = buildDocumentKey(job._id.toString(), file.name);
           const contentType = file.contentType || 'application/octet-stream';
           const presignedUrl = await getUploadUrl({ key, contentType, expiresIn: 300 });
@@ -2414,8 +2432,7 @@ router.post(
             contentType,
             size: Number(file.size) || 0,
             note: normalizeDocNote(file.note),
-            isSiteInfo: file.isFsrAttachment === true ? false : Boolean(file.isSiteInfo),
-            isFsrAttachment: file.isFsrAttachment === true,
+            ...flags,
             presignedUrl,
             expiresIn: 300,
           };
@@ -2440,6 +2457,7 @@ router.post(
     body('documents.*.note').optional().isString().withMessage('document note must be a string'),
     body('documents.*.isSiteInfo').optional().isBoolean().withMessage('isSiteInfo must be a boolean'),
     body('documents.*.isFsrAttachment').optional().isBoolean().withMessage('isFsrAttachment must be a boolean').toBoolean(),
+    body('documents.*.officeOnly').optional().isBoolean().withMessage('officeOnly must be a boolean').toBoolean(),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -2473,7 +2491,7 @@ router.post(
         }
 
         const meta = await headObject(item.key);
-        const isFsrAttachment = item.isFsrAttachment === true;
+        const { isFsrAttachment, officeOnly, isSiteInfo } = uploadedDocumentFlags(item, req.user);
         createdDocs.push({
           _id: new mongoose.Types.ObjectId(),
           key: item.key,
@@ -2481,7 +2499,8 @@ router.post(
           contentType: meta.ContentType || 'application/octet-stream',
           size: Number(meta.ContentLength) || 0,
           note: normalizeDocNote(item.note),
-          isSiteInfo: isFsrAttachment ? false : Boolean(item.isSiteInfo),
+          isSiteInfo,
+          officeOnly,
           fsrJob: isFsrAttachment ? job._id : null,
           uploadedBy: req.user._id,
           uploadedAt: new Date(),
@@ -2509,9 +2528,12 @@ router.post(
         ? `${actorWithRole(req.user)} uploaded "${firstFile}" to ${target}`
         : `${actorWithRole(req.user)} uploaded ${latest.length} documents to ${target}`;
 
+      // Technicians aren't told about office-only files.
       const recipientIds = [];
-      if (job.assignedTechnician?._id) recipientIds.push(job.assignedTechnician._id);
-      if (job.secondaryAssignedTechnician) recipientIds.push(job.secondaryAssignedTechnician);
+      if (!createdDocs.some((doc) => doc.officeOnly)) {
+        if (job.assignedTechnician?._id) recipientIds.push(job.assignedTechnician._id);
+        if (job.secondaryAssignedTechnician) recipientIds.push(job.secondaryAssignedTechnician);
+      }
 
       createNotification({
         type: 'JOB_DOCUMENT_UPLOADED',
@@ -2546,7 +2568,10 @@ router.get('/:id/documents/:docId/url', async (req, res) => {
     const familyJobs = await loadDocumentFamilyJobs(job);
     const match = findDocumentInFamilyJobs(familyJobs, req.params.docId);
     const doc = match?.doc;
-    if (!doc) return res.status(404).json({ success: false, error: 'Document not found' });
+    // Office-only documents don't exist as far as technicians are concerned.
+    if (!doc || (doc.officeOnly && req.user.role === ROLES.TECHNICIAN)) {
+      return res.status(404).json({ success: false, error: 'Document not found' });
+    }
 
     const url = await getDownloadUrl({
       key: doc.key,
@@ -2613,10 +2638,12 @@ router.delete('/:id/documents/:docId', async (req, res) => {
       await familyJob.save();
     }
 
-    // Notify admins/managers + assigned tech
+    // Notify admins/managers + assigned tech (not about office-only documents)
     const recipientIds = [];
-    if (job.assignedTechnician?._id) recipientIds.push(job.assignedTechnician._id);
-    if (job.secondaryAssignedTechnician) recipientIds.push(job.secondaryAssignedTechnician);
+    if (!doc.officeOnly) {
+      if (job.assignedTechnician?._id) recipientIds.push(job.assignedTechnician._id);
+      if (job.secondaryAssignedTechnician) recipientIds.push(job.secondaryAssignedTechnician);
+    }
 
     let message = `${actorWithRole(req.user)} deleted "${fileName}" from job "${job.title}"`;
     if (reason) message += ` - Reason: ${reason}`;
@@ -2665,6 +2692,14 @@ router.patch(
       if (!doc) return res.status(404).json({ success: false, error: 'Document not found' });
 
       const nextValue = Boolean(req.body.isSiteInfo);
+      if (nextValue && (doc.officeOnly || doc.fsrJob)) {
+        return res.status(400).json({
+          success: false,
+          error: doc.officeOnly
+            ? "An office-only document can't be site info"
+            : "A file attached to the FSR can't be site info",
+        });
+      }
       // Mirror the flag onto the same document across all linked family jobs.
       for (const familyJob of familyJobs) {
         let changed = false;

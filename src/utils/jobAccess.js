@@ -76,6 +76,41 @@ function fsrAttachmentsOf(documents, jobId) {
     .sort((a, b) => new Date(b.uploadedAt || 0) - new Date(a.uploadedAt || 0));
 }
 
+/**
+ * How an uploaded file is filed. An FSR attachment is never office only or site info. Only the office
+ * can file a document as office only (e.g. a purchase order), and that one is never site info either.
+ */
+function uploadedDocumentFlags(item, user) {
+  const isFsrAttachment = item?.isFsrAttachment === true;
+  const officeOnly =
+    !isFsrAttachment && item?.officeOnly === true && [ROLES.ADMIN, ROLES.OFFICE_MANAGER].includes(user?.role);
+  return { isFsrAttachment, officeOnly, isSiteInfo: !isFsrAttachment && !officeOnly && Boolean(item?.isSiteInfo) };
+}
+
+/**
+ * A response body as a technician may see it: every `documents` list in it, at any depth, without
+ * office-only documents (e.g. purchase orders). Mongoose documents are turned into plain JSON first.
+ */
+function withoutOfficeOnlyDocuments(body) {
+  if (body === undefined || body === null) return body;
+  const plain = JSON.parse(JSON.stringify(body));
+  const strip = (node) => {
+    if (Array.isArray(node)) {
+      node.forEach(strip);
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'documents' && Array.isArray(value)) {
+        node[key] = value.filter((doc) => !doc?.officeOnly);
+      }
+      strip(node[key]);
+    }
+  };
+  strip(plain);
+  return plain;
+}
+
 function formatRoleLabel(role) {
   if (!role) return 'User';
   if (role === ROLES.OFFICE_MANAGER) return 'Office Manager';
@@ -92,6 +127,8 @@ module.exports = {
   canAccessJob,
   canDeleteJobDocument,
   fsrAttachmentsOf,
+  withoutOfficeOnlyDocuments,
+  uploadedDocumentFlags,
   formatRoleLabel,
   actorWithRole,
 };

@@ -1,6 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { canDeleteJobDocument, fsrAttachmentsOf } = require('../src/utils/jobAccess');
+const {
+  canDeleteJobDocument,
+  fsrAttachmentsOf,
+  withoutOfficeOnlyDocuments,
+  uploadedDocumentFlags,
+} = require('../src/utils/jobAccess');
 
 const admin = { _id: 'a1', role: 'ADMIN' };
 const manager = { _id: 'm1', role: 'OFFICE_MANAGER' };
@@ -45,4 +50,51 @@ test("fsrAttachmentsOf: only files attached to this job's FSR, newest first, wit
 
 test('fsrAttachmentsOf: no documents → empty list', () => {
   assert.deepEqual(fsrAttachmentsOf(undefined, 'job1'), []);
+});
+
+test('withoutOfficeOnlyDocuments: drops office-only documents from every job in a response', () => {
+  const body = {
+    success: true,
+    data: {
+      _id: 'job1',
+      documents: [{ _id: 'd1' }, { _id: 'po', officeOnly: true }],
+      linkedLead: { documents: [{ _id: 'd2', officeOnly: true }, { _id: 'd3', officeOnly: false }] },
+      returnVisitJobs: [{ _id: 'job2', documents: [{ _id: 'po2', officeOnly: true }] }],
+    },
+  };
+  const result = withoutOfficeOnlyDocuments(body);
+  assert.deepEqual(result.data.documents.map((d) => d._id), ['d1']);
+  assert.deepEqual(result.data.linkedLead.documents.map((d) => d._id), ['d3']);
+  assert.deepEqual(result.data.returnVisitJobs[0].documents, []);
+  assert.equal(result.success, true);
+});
+
+test('withoutOfficeOnlyDocuments: works on Mongoose documents (anything with toJSON)', () => {
+  const job = { toJSON: () => ({ _id: 'job1', documents: [{ _id: 'po', officeOnly: true }, { _id: 'd1' }] }) };
+  const result = withoutOfficeOnlyDocuments({ data: [job] });
+  assert.deepEqual(result.data[0].documents.map((d) => d._id), ['d1']);
+});
+
+test('withoutOfficeOnlyDocuments: leaves other bodies alone', () => {
+  assert.equal(withoutOfficeOnlyDocuments(undefined), undefined);
+  assert.equal(withoutOfficeOnlyDocuments(null), null);
+  assert.deepEqual(withoutOfficeOnlyDocuments({ success: false, error: 'x' }), { success: false, error: 'x' });
+});
+
+test('uploadedDocumentFlags: the office can file a document as office only, which is never site info', () => {
+  assert.deepEqual(uploadedDocumentFlags({ officeOnly: true, isSiteInfo: true }, admin), { isFsrAttachment: false, officeOnly: true, isSiteInfo: false });
+  assert.deepEqual(uploadedDocumentFlags({ officeOnly: true }, manager), { isFsrAttachment: false, officeOnly: true, isSiteInfo: false });
+});
+
+test("uploadedDocumentFlags: a technician's upload is never office only", () => {
+  assert.deepEqual(uploadedDocumentFlags({ officeOnly: true }, tech), { isFsrAttachment: false, officeOnly: false, isSiteInfo: false });
+});
+
+test('uploadedDocumentFlags: an FSR attachment is neither office only nor site info', () => {
+  assert.deepEqual(uploadedDocumentFlags({ isFsrAttachment: true, officeOnly: true, isSiteInfo: true }, admin), { isFsrAttachment: true, officeOnly: false, isSiteInfo: false });
+});
+
+test('uploadedDocumentFlags: a plain document keeps its site-info choice', () => {
+  assert.deepEqual(uploadedDocumentFlags({ isSiteInfo: true }, admin), { isFsrAttachment: false, officeOnly: false, isSiteInfo: true });
+  assert.deepEqual(uploadedDocumentFlags({}, tech), { isFsrAttachment: false, officeOnly: false, isSiteInfo: false });
 });

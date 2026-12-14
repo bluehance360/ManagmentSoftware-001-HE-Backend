@@ -72,6 +72,11 @@ const documentSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    /** Office only (e.g. a purchase order): never sent to technicians. */
+    officeOnly: {
+      type: Boolean,
+      default: false,
+    },
     /** Set when the file is attached to an FSR (e.g. the LMCS file): the job whose FSR it belongs to. */
     fsrJob: {
       type: mongoose.Schema.Types.ObjectId,
