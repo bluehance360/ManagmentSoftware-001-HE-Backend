@@ -4,6 +4,8 @@ const User = require('../models/User');
 const JobType = require('../models/JobType');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES, TECH_CALENDAR_COLORS } = require('../config/constants');
+const { isTechnician, withRole, normalizeRoles, rolesLabel } = require('../utils/roles');
+const { emitToUsers } = require('../socket');
 const { sendAccountDeletedEmail } = require('../services/EmailService');
 const { getDownloadUrl, deleteObject } = require('../services/S3Service');
 
@@ -22,7 +24,7 @@ router.get('/', authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER), async (req, res) =
     const { role, isActive } = req.query;
 
     let filter = {};
-    if (role) filter.role = role;
+    if (role) Object.assign(filter, withRole(role));
     if (isActive !== undefined) filter.isActive = isActive === 'true';
 
     const users = await User.find(filter).sort({ createdAt: -1 });
@@ -52,7 +54,7 @@ router.get(
       // Techs can hold multiple jobs at once, so no "busy" flag here; availability
       // for a date comes from approved time-off (GET /api/tech-timeouts/availability).
       const technicians = await User.find({
-        role: ROLES.TECHNICIAN,
+        ...withRole(ROLES.TECHNICIAN),
         isActive: true,
       }).select('name email certificates calendarColor').lean();
 
@@ -88,7 +90,7 @@ async function loadCertifiableJobType(jobTypeId) {
 async function loadTechnicianForCerts(id) {
   const tech = await User.findById(id);
   if (!tech) return { error: 'Technician not found', status: 404 };
-  if (tech.role !== ROLES.TECHNICIAN) {
+  if (!isTechnician(tech)) {
     return { error: 'Certificates only apply to technicians', status: 400 };
   }
   return { tech };
@@ -159,8 +161,8 @@ router.get(
   ],
   async (req, res) => {
     try {
-      const tech = await User.findById(req.params.id).select('certificates role').lean();
-      if (!tech || tech.role !== ROLES.TECHNICIAN) {
+      const tech = await User.findById(req.params.id).select('certificates role roles').lean();
+      if (!tech || !isTechnician(tech)) {
         return res.status(404).json({ success: false, error: 'Technician not found' });
       }
       const cert = (tech.certificates || []).find(
@@ -206,7 +208,7 @@ router.delete(
   async (req, res) => {
     try {
       const tech = await User.findById(req.params.id);
-      if (!tech || tech.role !== ROLES.TECHNICIAN) {
+      if (!tech || !isTechnician(tech)) {
         return res.status(404).json({ success: false, error: 'Technician not found' });
       }
       const idx = tech.certificates.findIndex(
@@ -250,12 +252,60 @@ router.patch(
 
     try {
       const tech = await User.findOneAndUpdate(
-        { _id: req.params.id, role: ROLES.TECHNICIAN },
+        { _id: req.params.id, ...withRole(ROLES.TECHNICIAN) },
         { $set: { calendarColor: req.body.calendarColor } },
         { new: true }
       ).select('name calendarColor');
       if (!tech) return res.status(404).json({ success: false, error: 'Technician not found' });
       res.json({ success: true, data: { calendarColor: tech.calendarColor } });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+);
+
+/**
+ * @route   PATCH /api/users/:id/roles
+ * @desc    Set the roles a team member holds (e.g. Admin + Technician). Body: { roles: [...] }
+ * @access  Private (ADMIN only - Office Managers cannot change roles)
+ */
+router.patch(
+  '/:id/roles',
+  authorize(ROLES.ADMIN),
+  [
+    param('id').isMongoId().withMessage('Invalid user ID'),
+    body('roles').isArray({ min: 1 }).withMessage('Select at least one role'),
+    body('roles.*')
+      .isIn(Object.values(ROLES))
+      .withMessage(`Role must be one of: ${Object.values(ROLES).join(', ')}`),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, error: errors.array()[0].msg });
+    }
+    try {
+      const roles = normalizeRoles(req.body.roles);
+      const user = await User.findById(req.params.id);
+      if (!user) {
+        return res.status(404).json({ success: false, error: 'User not found' });
+      }
+      // An admin can't take Administrator away from themselves (no locking yourself out).
+      if (String(user._id) === String(req.user._id) && !roles.includes(ROLES.ADMIN)) {
+        return res.status(400).json({ success: false, error: 'You cannot remove the Administrator role from yourself' });
+      }
+
+      user.roles = roles; // the model sets `role` to the highest of them
+      await user.save();
+
+      emitToUsers({
+        event: 'team:updated',
+        data: {},
+        recipientRoles: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
+        excludeUserId: req.user._id,
+      });
+
+      res.json({ success: true, data: user, message: `Roles updated: ${rolesLabel(roles)}` });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }

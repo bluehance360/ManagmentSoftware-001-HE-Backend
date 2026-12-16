@@ -123,3 +123,24 @@ test("siteInfoMarkError: office-only and FSR files can't be site info", () => {
   assert.equal(siteInfoMarkError({ siteInfoMode: 'PDF' }, { officeOnly: true }, true), "An office-only document can't be site info");
   assert.equal(siteInfoMarkError({ siteInfoMode: 'PDF' }, { fsrJob: 'j1' }, true), "A file attached to the FSR can't be site info");
 });
+
+test('canAddReceipt: technicians on their own jobs; Admin + Technician only on jobs assigned to them', () => {
+  const { canAddReceipt } = require('../src/utils/jobAccess');
+  const brian = { _id: 'b1', role: 'ADMIN', roles: ['ADMIN', 'TECHNICIAN'] };
+  const job = (fields) => ({ status: 'IN_PROGRESS', ...fields });
+
+  assert.equal(canAddReceipt(tech, job({ assignedTechnician: 't1' })), true);
+  assert.equal(canAddReceipt(tech, job({ secondaryAssignedTechnician: { _id: 't1' } })), true);
+  assert.equal(canAddReceipt(tech, job({ assignedTechnician: 't2' })), false);
+
+  assert.equal(canAddReceipt(brian, job({ assignedTechnician: 'b1' })), true);
+  assert.equal(canAddReceipt(brian, job({ secondaryAssignedTechnician: 'b1' })), true);
+  assert.equal(canAddReceipt(brian, job({ assignedTechnician: 't1' })), false);
+  assert.equal(
+    canAddReceipt(brian, job({ status: 'CONFIRMED', jobVisitKind: 'RETURN', parentJob: { assignedTechnician: 'b1' } })),
+    true
+  );
+
+  assert.equal(canAddReceipt(admin, job({ assignedTechnician: 'a1' })), false);
+  assert.equal(canAddReceipt(manager, job({ assignedTechnician: 'm1' })), false);
+});

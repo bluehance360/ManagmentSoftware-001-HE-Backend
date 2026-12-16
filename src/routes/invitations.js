@@ -4,6 +4,7 @@ const Invitation = require('../models/Invitation');
 const User = require('../models/User');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES } = require('../config/constants');
+const { normalizeRoles, userRoles, rolesLabel } = require('../utils/roles');
 const { sendInvitationEmail, sendInviteRevokedEmail } = require('../services/EmailService');
 const { createNotification } = require('../services/NotificationService');
 const { emitToUsers } = require('../socket');
@@ -53,7 +54,10 @@ router.post(
   authorize(ROLES.ADMIN),
   [
     body('email').isEmail().withMessage('Valid email is required'),
-    body('role')
+    // `roles` (one or more); a single `role` is still accepted.
+    body('roles').optional().isArray().withMessage('roles must be an array'),
+    body(['roles.*', 'role'])
+      .optional()
       .isIn(Object.values(ROLES))
       .withMessage(`Role must be one of: ${Object.values(ROLES).join(', ')}`),
   ],
@@ -64,7 +68,11 @@ router.post(
     }
 
     try {
-      const { email, role } = req.body;
+      const { email } = req.body;
+      const roles = normalizeRoles(req.body.roles?.length ? req.body.roles : req.body.role);
+      if (!roles.length) {
+        return res.status(400).json({ success: false, error: 'Select at least one role' });
+      }
 
       // Check if user already exists
       const existingUser = await User.findOne({ email });
@@ -94,7 +102,7 @@ router.post(
 
       const invitation = await Invitation.create({
         email,
-        role,
+        roles, // the model sets `role` to the highest of them
         token,
         invitedBy: req.user._id,
         expiresAt,
@@ -105,7 +113,7 @@ router.post(
       try {
         await sendInvitationEmail({
           to: email,
-          role,
+          role: rolesLabel(roles),
           token,
           invitedByName: req.user.name,
         });
@@ -128,6 +136,7 @@ router.post(
         data: {
           email: invitation.email,
           role: invitation.role,
+          roles: invitation.roles,
           expiresAt: invitation.expiresAt,
         },
       });
@@ -160,6 +169,7 @@ router.get('/verify/:token', async (req, res) => {
       data: {
         email: invitation.email,
         role: invitation.role,
+        roles: userRoles(invitation),
       },
     });
   } catch (error) {
@@ -215,18 +225,14 @@ router.post(
         email: invitation.email,
         password,
         name,
-        role: invitation.role,
+        roles: userRoles(invitation),
       });
 
       // Remove invitation from DB (no longer needed)
       await Invitation.findByIdAndDelete(invitation._id);
 
       // Notify all admins that a new member joined
-      const roleLabel = {
-        [ROLES.ADMIN]: 'Administrator',
-        [ROLES.OFFICE_MANAGER]: 'Office Manager',
-        [ROLES.TECHNICIAN]: 'Technician',
-      }[newUser.role] || newUser.role;
+      const roleLabel = rolesLabel(userRoles(newUser));
 
       createNotification({
         type: 'TEAM_MEMBER_JOINED',
@@ -263,7 +269,8 @@ router.delete(
         return res.status(400).json({ success: false, error: 'Invitation already accepted' });
       }
 
-      const { email, role } = invitation;
+      const { email } = invitation;
+      const role = rolesLabel(userRoles(invitation));
       await Invitation.findByIdAndDelete(req.params.id);
       broadcastTeamUpdate(req.user._id);
 

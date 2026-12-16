@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { userRoles } = require('../utils/roles');
 
 /**
  * Authentication middleware
@@ -74,10 +75,12 @@ const authorize = (...allowedRoles) => {
       });
     }
 
-    if (!allowedRoles.includes(req.user.role)) {
+    // Any of the user's roles will do (an Admin + Technician passes technician-only routes too).
+    const roles = userRoles(req.user);
+    if (!roles.some((role) => allowedRoles.includes(role))) {
       return res.status(403).json({
         success: false,
-        error: `Access denied. Required roles: ${allowedRoles.join(', ')}. Your role: ${req.user.role}`,
+        error: `Access denied. Required roles: ${allowedRoles.join(', ')}. Your roles: ${roles.join(', ')}`,
       });
     }
 

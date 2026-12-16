@@ -39,7 +39,7 @@ async function createNotification({
 
     if (recipientRoles && recipientRoles.length > 0) {
       const users = await User.find({
-        role: { $in: recipientRoles },
+        roles: { $in: recipientRoles },
         isActive: true,
       }).select('_id');
       users.forEach((u) => {

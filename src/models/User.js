@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const { ROLES, TECH_CALENDAR_COLORS } = require('../config/constants');
+const { normalizeRoles, primaryRole } = require('../utils/roles');
 
 // Certificate file attached to an older certification. New certifications are marked
 // without a document, so this is optional.
@@ -62,10 +63,16 @@ const userSchema = new mongoose.Schema(
       required: [true, 'Name is required'],
       trim: true,
     },
+    // The highest of `roles`; drives permissions. Kept in sync with `roles` on save.
     role: {
       type: String,
       enum: Object.values(ROLES),
       default: ROLES.TECHNICIAN,
+    },
+    // Every role the user holds (e.g. ADMIN + TECHNICIAN). See utils/roles.js.
+    roles: {
+      type: [{ type: String, enum: Object.values(ROLES) }],
+      default: undefined,
     },
     isActive: {
       type: Boolean,
@@ -87,6 +94,16 @@ const userSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+// Keep `roles` and `role` in step: roles normalized (falls back to role), role = highest.
+userSchema.pre('validate', function syncRoles(next) {
+  const roles = normalizeRoles(this.roles?.length ? this.roles : this.role);
+  if (roles.length) {
+    this.roles = roles;
+    this.role = primaryRole(roles);
+  }
+  next();
+});
 
 // Hash password before saving
 userSchema.pre('save', async function (next) {

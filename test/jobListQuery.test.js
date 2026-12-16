@@ -42,3 +42,10 @@ test('withCalendarRange: keeps the filter\'s own $or and $and (technician and cu
     $and: [{ c: 3 }, { scheduledDate: { $lte: '2026-12-31' } }, startsOrRunsInto('2026-12-01')],
   });
 });
+
+test('withAssignedToUser: jobs where the user is the primary or secondary technician, ANDed with the rest', () => {
+  const { withAssignedToUser } = require('../src/utils/jobListQuery');
+  const mine = { $or: [{ assignedTechnician: 'b1' }, { secondaryAssignedTechnician: 'b1' }] };
+  assert.deepEqual(withAssignedToUser({ status: 'ASSIGNED' }, 'b1'), { status: 'ASSIGNED', $and: [mine] });
+  assert.deepEqual(withAssignedToUser({ $and: [{ x: 1 }] }, 'b1'), { $and: [{ x: 1 }, mine] });
+});

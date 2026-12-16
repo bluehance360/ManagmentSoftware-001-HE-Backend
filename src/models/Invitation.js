@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 const { ROLES } = require('../config/constants');
+const { normalizeRoles, primaryRole } = require('../utils/roles');
 
 const invitationSchema = new mongoose.Schema(
   {
@@ -14,6 +15,11 @@ const invitationSchema = new mongoose.Schema(
       type: String,
       enum: Object.values(ROLES),
       required: [true, 'Role is required'],
+    },
+    // Every role the new member will hold; `role` is the highest of them.
+    roles: {
+      type: [{ type: String, enum: Object.values(ROLES) }],
+      default: undefined,
     },
     token: {
       type: String,
@@ -36,6 +42,15 @@ const invitationSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+invitationSchema.pre('validate', function syncRoles(next) {
+  const roles = normalizeRoles(this.roles?.length ? this.roles : this.role);
+  if (roles.length) {
+    this.roles = roles;
+    this.role = primaryRole(roles);
+  }
+  next();
+});
 
 invitationSchema.index({ token: 1 });
 invitationSchema.index({ email: 1 });

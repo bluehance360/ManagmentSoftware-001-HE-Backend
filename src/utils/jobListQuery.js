@@ -31,4 +31,10 @@ function withCalendarRange(filter, from, to) {
   return clauses.length ? { ...filter, $and: [...(filter.$and || []), ...clauses] } : filter;
 }
 
-module.exports = { jobListSort, jobListSkip, withCalendarRange };
+/** "My jobs": only jobs where `userId` is the primary or secondary technician. */
+function withAssignedToUser(filter, userId) {
+  const mine = { $or: [{ assignedTechnician: userId }, { secondaryAssignedTechnician: userId }] };
+  return { ...filter, $and: [...(filter.$and || []), mine] };
+}
+
+module.exports = { jobListSort, jobListSkip, withCalendarRange, withAssignedToUser };

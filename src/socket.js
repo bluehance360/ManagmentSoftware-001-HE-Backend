@@ -1,6 +1,7 @@
 const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const User = require('./models/User');
+const { userRoles } = require('./utils/roles');
 
 let io = null;
 
@@ -19,11 +20,12 @@ function initSocket(httpServer) {
       if (!token) return next(new Error('Authentication required'));
 
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      const user = await User.findById(decoded.id).select('_id name role');
+      const user = await User.findById(decoded.id).select('_id name role roles');
       if (!user) return next(new Error('User not found'));
 
       socket.userId = user._id.toString();
       socket.userRole = user.role;
+      socket.userRoles = userRoles(user);
       next();
     } catch {
       next(new Error('Invalid token'));
@@ -33,8 +35,8 @@ function initSocket(httpServer) {
   io.on('connection', (socket) => {
     // Join a personal room so we can target specific users
     socket.join(`user:${socket.userId}`);
-    // Join a role-based room
-    socket.join(`role:${socket.userRole}`);
+    // Join a room per role held (an Admin + Technician gets both rooms)
+    socket.userRoles.forEach((role) => socket.join(`role:${role}`));
 
     socket.on('disconnect', () => {
       // cleanup handled automatically

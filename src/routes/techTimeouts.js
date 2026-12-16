@@ -6,6 +6,7 @@ const Notification = require('../models/Notification');
 const User = require('../models/User');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES, JOB_STATUS, TIMEOUT_REQUEST_STATUS } = require('../config/constants');
+const { isTechnician, withRole } = require('../utils/roles');
 const { createNotification } = require('../services/NotificationService');
 const { emitToUsers, getIO } = require('../socket');
 const {
@@ -166,7 +167,7 @@ router.get(
         return res.status(400).json({ success: false, error: 'endDate must be in YYYY-MM-DD format' });
       }
 
-      const allTechs = await User.find({ role: ROLES.TECHNICIAN, isActive: true })
+      const allTechs = await User.find({ ...withRole(ROLES.TECHNICIAN), isActive: true })
         .select('name email')
         .lean();
 
@@ -246,8 +247,8 @@ router.get(
   authorize(ROLES.ADMIN, ROLES.OFFICE_MANAGER),
   async (req, res) => {
     try {
-      const tech = await User.findById(req.params.id).select('name email role certificates calendarColor');
-      if (!tech || tech.role !== ROLES.TECHNICIAN) {
+      const tech = await User.findById(req.params.id).select('name email role roles certificates calendarColor');
+      if (!tech || !isTechnician(tech)) {
         return res.status(404).json({ success: false, error: 'Technician not found' });
       }
 
@@ -311,8 +312,8 @@ router.post(
 
       // Admin/Manager can create timeout for a specific tech
       if (req.body.technicianId && [ROLES.ADMIN, ROLES.OFFICE_MANAGER].includes(req.user.role)) {
-        const tech = await User.findById(req.body.technicianId).select('name role');
-        if (!tech || tech.role !== ROLES.TECHNICIAN) {
+        const tech = await User.findById(req.body.technicianId).select('name role roles');
+        if (!tech || !isTechnician(tech)) {
           return res.status(404).json({ success: false, error: 'Technician not found' });
         }
         techId = tech._id;

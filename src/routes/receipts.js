@@ -4,7 +4,7 @@ const Job = require('../models/Job');
 const Receipt = require('../models/Receipt');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES, RECEIPT_STATUS, RECEIPT_MAX_PHOTOS } = require('../config/constants');
-const { canAccessJob, actorWithRole } = require('../utils/jobAccess');
+const { canAccessJob, canAddReceipt, actorWithRole } = require('../utils/jobAccess');
 const {
   buildReceiptKey,
   getUploadUrl,
@@ -105,7 +105,8 @@ function sameId(a, b) {
  * Load the job and check the user can see it. The raw parentJob id is kept (rather than
  * populated) so the family root stays correct even if the parent job was deleted.
  */
-async function loadAccessibleJob(req) {
+/** `forUpload`: also require that the user may add receipts here (see canAddReceipt). */
+async function loadAccessibleJob(req, { forUpload = false } = {}) {
   const job = await Job.findById(req.params.id)
     .select('_id title status assignedTechnician secondaryAssignedTechnician parentJob jobVisitKind')
     .lean();
@@ -117,8 +118,12 @@ async function loadAccessibleJob(req) {
       .select('_id assignedTechnician secondaryAssignedTechnician')
       .lean();
   }
-  if (!canAccessJob(req.user, { ...job, parentJob: parent })) {
+  const withParent = { ...job, parentJob: parent };
+  if (!canAccessJob(req.user, withParent)) {
     throw httpError(403, 'Not authorized to view receipts for this job');
+  }
+  if (forUpload && !canAddReceipt(req.user, withParent)) {
+    throw httpError(403, 'Only a technician assigned to this job can add receipts');
   }
   return job;
 }
@@ -225,7 +230,7 @@ router.post(
   async (req, res) => {
     if (rejectInvalid(req, res)) return;
     try {
-      const job = await loadAccessibleJob(req);
+      const job = await loadAccessibleJob(req, { forUpload: true });
       const files = req.body.files;
 
       const badType = files.find((f) => !RECEIPT_FILE_EXTENSIONS.has(fileExtension(f.name)));
@@ -261,7 +266,7 @@ router.post(
   async (req, res) => {
     if (rejectInvalid(req, res)) return;
     try {
-      const job = await loadAccessibleJob(req);
+      const job = await loadAccessibleJob(req, { forUpload: true });
       const photos = await resolveUploadedPhotos(req.body.photos, job._id);
 
       const receipt = new Receipt({

@@ -16,6 +16,7 @@ const Customer = require('../models/Customer');
 const JobType = require('../models/JobType');
 const TechTimeout = require('../models/TechTimeout');
 const { ROLES, JOB_STATUS, STATUS_TRANSITIONS, TIMEOUT_REQUEST_STATUS } = require('../config/constants');
+const { isTechnician } = require('../utils/roles');
 const {
   normalizeDateOnly,
   toLocalDateOnly,
@@ -389,7 +390,7 @@ async function assignTechnician(
   // 1) Verify technician exists and has correct role
   const technician = await User.findById(technicianId);
   if (!technician) return { error: 'Technician not found', status: 404 };
-  if (technician.role !== ROLES.TECHNICIAN) {
+  if (!isTechnician(technician)) {
     return { error: 'User is not a technician', status: 400 };
   }
   let secondaryTechnician = null;
@@ -399,7 +400,7 @@ async function assignTechnician(
     }
     secondaryTechnician = await User.findById(secondaryTechnicianId);
     if (!secondaryTechnician) return { error: 'Secondary technician not found', status: 404 };
-    if (secondaryTechnician.role !== ROLES.TECHNICIAN) {
+    if (!isTechnician(secondaryTechnician)) {
       return { error: 'Secondary user is not a technician', status: 400 };
     }
   }

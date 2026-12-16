@@ -1,4 +1,5 @@
 const { ROLES, JOB_STATUS } = require('../config/constants');
+const { isTechnician } = require('./roles');
 
 // Statuses at which an assigned technician can see a job.
 const TECH_VISIBLE_STATUSES = [
@@ -47,6 +48,17 @@ function canAccessJob(user, job) {
   }
 
   return false;
+}
+
+/**
+ * Whether this user may add a receipt to `job`: they hold the Technician role and could see the
+ * job as a technician (assigned to it, or to the parent of a return visit). An Admin + Technician
+ * is judged as a technician here, so only jobs they work on - not every job an admin can open.
+ * `job.parentJob` must be populated with its technicians for the return-visit rule.
+ */
+function canAddReceipt(user, job) {
+  if (!user || !isTechnician(user)) return false;
+  return canAccessJob({ _id: user._id, role: ROLES.TECHNICIAN }, job);
 }
 
 /**
@@ -140,6 +152,7 @@ module.exports = {
   siteInfoMarkError,
   TECH_VISIBLE_STATUSES,
   canAccessJob,
+  canAddReceipt,
   canDeleteJobDocument,
   fsrAttachmentsOf,
   withoutOfficeOnlyDocuments,

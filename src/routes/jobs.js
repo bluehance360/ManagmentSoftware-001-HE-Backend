@@ -9,12 +9,13 @@ const FsrDocument = require('../models/FsrDocument');
 const FsrSignatureRequest = require('../models/FsrSignatureRequest');
 const { authenticate, authorize } = require('../middleware/auth');
 const { ROLES, JOB_STATUS } = require('../config/constants');
+const { isTechnician } = require('../utils/roles');
 const JobService = require('../services/JobService');
 const LinkedJobService = require('../services/LinkedJobService');
 const { leadIdOf, releasesOnSignatureLink, linkedDeleteRefusal } = require('../utils/linkedJobs');
 const Customer = require('../models/Customer');
 const { internalJobsFilter, withCustomerJobsFilter, customerJobsQuery } = require('../utils/internalCustomer');
-const { jobListSort, jobListSkip, withCalendarRange } = require('../utils/jobListQuery');
+const { jobListSort, jobListSkip, withCalendarRange, withAssignedToUser } = require('../utils/jobListQuery');
 const {
   endDateRuleError,
   scheduledDateRuleError,
@@ -1196,7 +1197,7 @@ router.use((req, res, next) => {
 router.get('/', async (req, res) => {
   try {
     const {
-      status, assignedTechnician, jobType, internal, customer, sort, offset, from, to,
+      status, assignedTechnician, jobType, internal, customer, sort, offset, from, to, mine,
       page = 1, limit = 20,
     } = req.query;
     let filter = {};
@@ -1273,6 +1274,11 @@ router.get('/', async (req, res) => {
     }
     if (assignedTechnician && req.user.role !== ROLES.TECHNICIAN) {
       filter.assignedTechnician = assignedTechnician;
+    }
+    // "My jobs" (e.g. an Admin + Technician): only jobs they are assigned to. Technicians
+    // already see only their own jobs.
+    if (mine === 'true' && req.user.role !== ROLES.TECHNICIAN) {
+      filter = withAssignedToUser(filter, req.user._id);
     }
     if (jobType) {
       filter.jobType = normalizeJobType(jobType);
@@ -1972,11 +1978,11 @@ router.post(
         if (!req.body.technicianId) {
           return res.status(400).json({ success: false, error: 'Technician is required for a past job' });
         }
-        const technician = await User.findById(req.body.technicianId).select('role').lean();
+        const technician = await User.findById(req.body.technicianId).select('role roles').lean();
         if (!technician) {
           return res.status(404).json({ success: false, error: 'Technician not found' });
         }
-        if (technician.role !== ROLES.TECHNICIAN) {
+        if (!isTechnician(technician)) {
           return res.status(400).json({ success: false, error: 'User is not a technician' });
         }
       } else {
@@ -4139,8 +4145,8 @@ router.patch(
       const newTechName = newTech?.name || 'new technician';
       let newSecondaryTechName = '';
       if (nextSecondaryTechId) {
-        const newSecondaryTech = await User.findById(nextSecondaryTechId).select('name role');
-        if (!newSecondaryTech || newSecondaryTech.role !== ROLES.TECHNICIAN) {
+        const newSecondaryTech = await User.findById(nextSecondaryTechId).select('name role roles');
+        if (!newSecondaryTech || !isTechnician(newSecondaryTech)) {
           return res.status(400).json({ success: false, error: 'Secondary technician not found' });
         }
         newSecondaryTechName = newSecondaryTech.name;
