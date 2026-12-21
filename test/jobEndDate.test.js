@@ -168,6 +168,16 @@ test('incompleteBilledFrom: the status a late job was billed from (latest), else
   assert.equal(E.incompleteBilledFrom(history.slice(0, 2)), 'IN_PROGRESS');
   assert.equal(E.incompleteBilledFrom([{ fromStatus: 'COMPLETED', toStatus: 'BILLED' }]), 'IN_PROGRESS');
   assert.equal(E.incompleteBilledFrom(undefined), 'IN_PROGRESS');
+
+  const noChargeHistory = [
+    { fromStatus: 'ASSIGNED', toStatus: 'IN_PROGRESS' },
+    { fromStatus: 'IN_PROGRESS', toStatus: 'CLOSED' },
+  ];
+  assert.equal(E.incompleteBilledFrom(noChargeHistory, 'CLOSED'), 'IN_PROGRESS');
+  assert.equal(
+    E.incompleteBilledFrom([{ fromStatus: 'ASSIGNED', toStatus: 'CLOSED' }], 'CLOSED'),
+    'ASSIGNED'
+  );
 });
 
 test('jobDateSpan: scheduled date through end date, else only the scheduled date', () => {

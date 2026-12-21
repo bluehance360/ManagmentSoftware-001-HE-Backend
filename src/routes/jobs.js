@@ -3554,6 +3554,8 @@ router.patch(
       .withMessage(`Status must be one of: ${Object.values(JOB_STATUS).join(', ')}`),
     body('notes').optional().isString(),
     body('invoiceNumber').optional().custom(invoiceNumberValidator({ required: false })),
+    body('noCharge').optional().isBoolean(),
+    body('noChargeReason').optional().isString().isLength({ max: 500 }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -3578,7 +3580,11 @@ router.patch(
         req.body.status,
         req.user,
         req.body.notes,
-        { invoiceNumber }
+        {
+          invoiceNumber,
+          noCharge: Boolean(req.body.noCharge),
+          noChargeReason: typeof req.body.noChargeReason === 'string' ? req.body.noChargeReason : '',
+        }
       );
 
       if (result.error) {
@@ -3589,8 +3595,9 @@ router.patch(
       const job = result.data;
       if (req.body.status === JOB_STATUS.CONFIRMED) {
         await LinkedJobService.syncFollower(job._id, 'confirm', job, req.user);
-      } else if ([JOB_STATUS.COMPLETED, JOB_STATUS.BILLED].includes(req.body.status)) {
-        // Billed: an Incomplete programming job is billed without ever being Completed.
+      } else if ([JOB_STATUS.COMPLETED, JOB_STATUS.BILLED, JOB_STATUS.CLOSED].includes(req.body.status)) {
+        // Billed, or Closed with no charge: an Incomplete programming job can reach either
+        // without ever being Completed. releaseFollowerOf no-ops once already released.
         await LinkedJobService.releaseFollowerOf(job);
       }
       await LinkedJobService.attachLinkInfo(job, { detail: true, user: req.user });
@@ -3603,7 +3610,9 @@ router.patch(
         COMPLETED: `Job "${job.title}" has been completed`,
         BILLED: `Job "${job.title}" has been billed${job.invoiceNumber ? ` on invoice #${job.invoiceNumber}` : ''}`,
         PAID: `Job "${job.title}" has been marked as paid`,
-        CLOSED: `Job "${job.title}" has been closed`,
+        CLOSED: job.noCharge
+          ? `Job "${job.title}" closed with no charge${job.noChargeReason ? ` - ${job.noChargeReason}` : ''}`
+          : `Job "${job.title}" has been closed`,
       };
 
       // Notify the relevant people

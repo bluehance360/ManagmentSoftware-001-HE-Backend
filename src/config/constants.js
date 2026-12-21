@@ -32,6 +32,11 @@ const JOB_STATUS = {
 //
 // Flow: TENTATIVE → CONFIRMED → ASSIGNED → IN_PROGRESS → COMPLETED → BILLED
 //   - ASSIGNED: tech is notified immediately and can start work.
+//   - COMPLETED → CLOSED (skipping BILLED/PAID) is the "No Charge" outcome: work we won't invoice
+//     for (e.g. a rework visit for our own error). See JobService.transitionStatus's noCharge option.
+//   - A job locked Incomplete (end date passed, never started/finished) can reach BILLED or this
+//     same No Charge CLOSED straight from ASSIGNED/IN_PROGRESS - both bypass this map; see
+//     JobService.transitionStatus's billingIncomplete / closingIncompleteWithNoCharge.
 const STATUS_TRANSITIONS = {
   [JOB_STATUS.TENTATIVE]: {
     [JOB_STATUS.CONFIRMED]: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
@@ -47,6 +52,7 @@ const STATUS_TRANSITIONS = {
   },
   [JOB_STATUS.COMPLETED]: {
     [JOB_STATUS.BILLED]: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
+    [JOB_STATUS.CLOSED]: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],
   },
   [JOB_STATUS.BILLED]: {
     [JOB_STATUS.PAID]: [ROLES.ADMIN, ROLES.OFFICE_MANAGER],

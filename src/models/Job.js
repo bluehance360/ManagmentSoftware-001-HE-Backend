@@ -316,6 +316,25 @@ const jobSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    /**
+     * Set when a Completed job - or one locked Incomplete (never started/finished, its end date
+     * passed) - is closed with no charge instead of being billed (e.g. a rework visit to fix our
+     * own error). Skips BILLED/PAID entirely. Cleared by Undo.
+     */
+    noCharge: {
+      type: Boolean,
+      default: false,
+    },
+    /** Why this job won't be billed. Required when noCharge is set. */
+    noChargeReason: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    noChargeAt: {
+      type: Date,
+      default: null,
+    },
     notes: {
       type: String,
       trim: true,

@@ -256,34 +256,54 @@ async function createJob(data, userId) {
  */
 /**
  * `invoiceNumber` (normalized) is recorded when billing; its note goes in the status history.
+ * `noCharge` + `noChargeReason`: the "No Charge" outcome (skips Billed/Paid) for work we won't
+ * invoice for, e.g. a rework visit to fix our own error. Straight from Completed, or - same as
+ * billing - straight from Assigned / In Progress once the job is locked Incomplete.
  */
-async function transitionStatus(jobId, newStatus, user, notes, { invoiceNumber = '' } = {}) {
+async function transitionStatus(jobId, newStatus, user, notes, { invoiceNumber = '', noCharge = false, noChargeReason = '' } = {}) {
   // 1) Read current job to validate business rules
   const job = await Job.findById(jobId);
   if (!job) return { error: 'Job not found', status: 404 };
 
   const currentStatus = job.status;
 
-  // 2a) Incomplete (end date passed): never started or completed late. The office bills it
-  //     straight from Assigned / In Progress instead, once the FSR is submitted.
+  // 2a) Incomplete (end date passed): never started or completed late. The office bills it, or
+  //     closes it out with no charge, straight from Assigned / In Progress instead, once the FSR
+  //     is submitted.
   const lockedIncomplete = incompleteLocksWork(job, laDateOnly());
+
+  const closingWithNoCharge =
+    newStatus === JOB_STATUS.CLOSED && (currentStatus === JOB_STATUS.COMPLETED || lockedIncomplete);
+  if (closingWithNoCharge && !noCharge) {
+    return { error: 'A job can only move straight to Closed as a No Charge outcome', status: 400 };
+  }
+  if (closingWithNoCharge && !noChargeReason.trim()) {
+    return { error: 'A reason is required to close a job with no charge', status: 400 };
+  }
+
   const billingIncomplete = lockedIncomplete && newStatus === JOB_STATUS.BILLED;
+  const closingIncompleteWithNoCharge = lockedIncomplete && closingWithNoCharge;
   if (lockedIncomplete) {
     const moveError = incompleteMoveError(job, newStatus);
     if (moveError) return { error: moveError, status: 400 };
   }
-  if (billingIncomplete) {
+  if (billingIncomplete || closingIncompleteWithNoCharge) {
     if (![ROLES.ADMIN, ROLES.OFFICE_MANAGER].includes(user.role)) {
-      return { error: 'Only an admin or office manager can mark an Incomplete job as billed', status: 403 };
+      return { error: 'Only an admin or office manager can close out an Incomplete job', status: 403 };
     }
     const fsrDoc = await getFsrDocumentByJobId(jobId);
     if (fsrDoc && fsrDoc.status !== FSR_STATUS.SUBMITTED) {
-      return { error: 'The FSR must be submitted before this Incomplete job can be marked as billed.', status: 400 };
+      return {
+        error: billingIncomplete
+          ? 'The FSR must be submitted before this Incomplete job can be marked as billed.'
+          : 'The FSR must be submitted before this Incomplete job can be closed with no charge.',
+        status: 400,
+      };
     }
   }
 
   // 2) Validate transition + role
-  const err = billingIncomplete ? null : validateTransition(currentStatus, newStatus, user.role);
+  const err = (billingIncomplete || closingIncompleteWithNoCharge) ? null : validateTransition(currentStatus, newStatus, user.role);
   if (err) return { error: err, status: 400 };
 
   // 2b2) Incomplete / Return: cannot start work while request is pending or approved (OK again after REJECTED / cleared)
@@ -337,8 +357,13 @@ async function transitionStatus(jobId, newStatus, user, notes, { invoiceNumber =
     $set.billedAt = new Date();
     $set.invoiceNumber = billedInvoiceNumber;
   }
-  // Billed late: record it as Incomplete for good (the scheduler may not have yet).
-  if (billingIncomplete && !job.incompleteAt) $set.incompleteAt = new Date();
+  if (closingWithNoCharge) {
+    $set.noCharge = true;
+    $set.noChargeReason = noChargeReason.trim();
+    $set.noChargeAt = new Date();
+  }
+  // Closed out late: record it as Incomplete for good (the scheduler may not have yet).
+  if ((billingIncomplete || closingIncompleteWithNoCharge) && !job.incompleteAt) $set.incompleteAt = new Date();
 
   const historyEntry = {
     _id: new mongoose.Types.ObjectId(),
@@ -347,6 +372,7 @@ async function transitionStatus(jobId, newStatus, user, notes, { invoiceNumber =
     changedBy: user._id,
     changedAt: new Date(),
     notes:
+      (closingWithNoCharge && `No charge - ${noChargeReason.trim()}`) ||
       billedOnInvoiceNote(billedInvoiceNumber, notes) ||
       `Status changed from ${currentStatus} to ${newStatus}`,
   };
@@ -598,11 +624,18 @@ async function revertStatus(jobId, user) {
     return { error: 'Cannot revert - past jobs are recorded as completed', status: 400 };
   }
 
+  // A no-charge job skipped Billed/Paid - it goes straight back to Completed, unless it was
+  // closed straight from being locked Incomplete, which never was Completed either.
   // A late job billed as Incomplete never was Completed: it goes back to where it was billed from.
+  const closedNoCharge = job.status === JOB_STATUS.CLOSED && job.noCharge;
   const previousStatus =
-    job.status === JOB_STATUS.BILLED && job.incompleteAt
-      ? incompleteBilledFrom(job.statusHistory)
-      : STATUS_ORDER[currentIdx - 1];
+    closedNoCharge && job.incompleteAt
+      ? incompleteBilledFrom(job.statusHistory, JOB_STATUS.CLOSED)
+      : closedNoCharge
+        ? JOB_STATUS.COMPLETED
+        : job.status === JOB_STATUS.BILLED && job.incompleteAt
+          ? incompleteBilledFrom(job.statusHistory)
+          : STATUS_ORDER[currentIdx - 1];
 
   const $set = { status: previousStatus };
 
@@ -613,6 +646,11 @@ async function revertStatus(jobId, user) {
   }
   // Clear timestamp fields when stepping back past them
   if (job.status === JOB_STATUS.COMPLETED) $set.completedAt = null;
+  if (job.status === JOB_STATUS.CLOSED && job.noCharge) {
+    $set.noCharge = false;
+    $set.noChargeReason = '';
+    $set.noChargeAt = null;
+  }
   if (job.status === JOB_STATUS.BILLED) {
     $set.billedAt = null;
     $set.invoiceNumber = '';

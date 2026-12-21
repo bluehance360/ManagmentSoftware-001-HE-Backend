@@ -102,12 +102,15 @@ function incompleteMoveError(job, newStatus) {
   return null;
 }
 
-/** The status a late job was billed from (where Undo takes it back to): the latest such move, else In Progress. */
-function incompleteBilledFrom(statusHistory) {
+/**
+ * The status a late job was closed out from (where Undo takes it back to): the latest move to
+ * `toStatus` (BILLED, or CLOSED for a no-charge close), else In Progress.
+ */
+function incompleteBilledFrom(statusHistory, toStatus = 'BILLED') {
   const history = Array.isArray(statusHistory) ? statusHistory : [];
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const entry = history[i];
-    if (entry && entry.toStatus === 'BILLED') {
+    if (entry && entry.toStatus === toStatus) {
       return INCOMPLETE_WORK_STATUSES.includes(entry.fromStatus) ? entry.fromStatus : 'IN_PROGRESS';
     }
   }
