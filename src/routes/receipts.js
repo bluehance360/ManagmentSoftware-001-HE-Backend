@@ -26,8 +26,9 @@ const {
 
 // Mounted at /api/jobs/:id/receipts
 //
-// Technicians only upload receipt photos. Office staff read the photo, enter the amount,
-// and approve / reimburse / reject.
+// Technicians and office staff (Admin / Office Manager) can both upload a receipt; whoever
+// uploaded one is the only one who can edit or delete it. Office staff also read the photo,
+// enter the amount, and approve / reimburse / reject any receipt.
 const router = express.Router({ mergeParams: true });
 router.use(authenticate);
 
@@ -105,7 +106,11 @@ function sameId(a, b) {
  * Load the job and check the user can see it. The raw parentJob id is kept (rather than
  * populated) so the family root stays correct even if the parent job was deleted.
  */
-/** `forUpload`: also require that the user may add receipts here (see canAddReceipt). */
+/**
+ * `forUpload`: also require that the user may add receipts here. Office staff (Admin / Office
+ * Manager) can add a receipt to any job they can access; a technician - including an Admin +
+ * Technician - only to a job assigned to them (see canAddReceipt).
+ */
 async function loadAccessibleJob(req, { forUpload = false } = {}) {
   const job = await Job.findById(req.params.id)
     .select('_id title status assignedTechnician secondaryAssignedTechnician parentJob jobVisitKind')
@@ -122,7 +127,8 @@ async function loadAccessibleJob(req, { forUpload = false } = {}) {
   if (!canAccessJob(req.user, withParent)) {
     throw httpError(403, 'Not authorized to view receipts for this job');
   }
-  if (forUpload && !canAddReceipt(req.user, withParent)) {
+  const isOfficeStaff = [ROLES.ADMIN, ROLES.OFFICE_MANAGER].includes(req.user.role);
+  if (forUpload && !isOfficeStaff && !canAddReceipt(req.user, withParent)) {
     throw httpError(403, 'Only a technician assigned to this job can add receipts');
   }
   return job;
@@ -214,10 +220,10 @@ router.get('/', [param('id').isMongoId().withMessage('Invalid job ID')], async (
   }
 });
 
-// ── POST /api/jobs/:id/receipts/presign (TECHNICIAN) ────────────────
+// ── POST /api/jobs/:id/receipts/presign (TECHNICIAN, ADMIN, OFFICE_MANAGER) ─
 router.post(
   '/presign',
-  authorize(ROLES.TECHNICIAN),
+  authorize(ROLES.TECHNICIAN, ROLES.ADMIN, ROLES.OFFICE_MANAGER),
   [
     param('id').isMongoId().withMessage('Invalid job ID'),
     body('files')
@@ -257,11 +263,11 @@ router.post(
   }
 );
 
-// ── POST /api/jobs/:id/receipts (TECHNICIAN) ────────────────────────
+// ── POST /api/jobs/:id/receipts (TECHNICIAN, ADMIN, OFFICE_MANAGER) ─────────
 // Body: { photos: [{ key, fileName }] } - photos only; the office enters the amount.
 router.post(
   '/',
-  authorize(ROLES.TECHNICIAN),
+  authorize(ROLES.TECHNICIAN, ROLES.ADMIN, ROLES.OFFICE_MANAGER),
   [param('id').isMongoId().withMessage('Invalid job ID'), ...photosValidators],
   async (req, res) => {
     if (rejectInvalid(req, res)) return;
@@ -305,9 +311,10 @@ router.post(
 
 // ── PATCH /api/jobs/:id/receipts/:receiptId (uploader) ──────────────
 // Change the photos (add a page, retake a blurry one). Editing a rejected receipt resubmits it.
+// Whoever uploaded it (tech or office) may edit it - checked below, not just by role.
 router.patch(
   '/:receiptId',
-  authorize(ROLES.TECHNICIAN),
+  authorize(ROLES.TECHNICIAN, ROLES.ADMIN, ROLES.OFFICE_MANAGER),
   [
     param('id').isMongoId().withMessage('Invalid job ID'),
     param('receiptId').isMongoId().withMessage('Invalid receipt ID'),
@@ -391,7 +398,7 @@ router.patch(
 // ── DELETE /api/jobs/:id/receipts/:receiptId (uploader) ─────────────
 router.delete(
   '/:receiptId',
-  authorize(ROLES.TECHNICIAN),
+  authorize(ROLES.TECHNICIAN, ROLES.ADMIN, ROLES.OFFICE_MANAGER),
   [
     param('id').isMongoId().withMessage('Invalid job ID'),
     param('receiptId').isMongoId().withMessage('Invalid receipt ID'),

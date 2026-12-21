@@ -1193,6 +1193,84 @@ router.use((req, res, next) => {
   return next();
 });
 
+
+async function visibleJobsFilter(user, status) {
+  const filter = {};
+
+  if (user.role === ROLES.TECHNICIAN) {
+    const techVisibleStatuses = [
+      JOB_STATUS.ASSIGNED,
+      JOB_STATUS.IN_PROGRESS,
+      JOB_STATUS.COMPLETED,
+      JOB_STATUS.BILLED,
+      JOB_STATUS.PAID,
+      JOB_STATUS.CLOSED,
+    ];
+    const returnExtraStatuses = [JOB_STATUS.TENTATIVE, JOB_STATUS.CONFIRMED];
+    const statusConstraint = status
+      ? techVisibleStatuses.includes(status) || returnExtraStatuses.includes(status)
+        ? { status }
+        : { status: '__none__' }
+      : null;
+
+    const myParentIds = await Job.find({
+      $or: [
+        { assignedTechnician: user._id },
+        { secondaryAssignedTechnician: user._id },
+      ],
+    }).distinct('_id');
+
+    const returnVisitBranch =
+      myParentIds.length > 0
+        ? {
+          $and: [
+            { parentJob: { $in: myParentIds } },
+            { jobVisitKind: 'RETURN' },
+            statusConstraint
+              ? statusConstraint
+              : { status: { $in: [...techVisibleStatuses, ...returnExtraStatuses] } },
+          ],
+        }
+        : { _id: { $exists: false } };
+
+    const assignedBranch = {
+      $and: [
+        {
+          $or: [
+            { assignedTechnician: user._id },
+            { secondaryAssignedTechnician: user._id },
+          ],
+        },
+        statusConstraint
+          ? statusConstraint
+          : { status: { $in: techVisibleStatuses } },
+      ],
+    };
+
+    filter.$or = [assignedBranch, returnVisitBranch];
+  } else if (user.role === ROLES.OFFICE_MANAGER) {
+    // Managers see everything including TENTATIVE
+    const managerVisibleStatuses = [
+      JOB_STATUS.TENTATIVE,
+      JOB_STATUS.CONFIRMED,
+      JOB_STATUS.ASSIGNED,
+      JOB_STATUS.IN_PROGRESS,
+      JOB_STATUS.COMPLETED,
+      JOB_STATUS.BILLED,
+      JOB_STATUS.PAID,
+      JOB_STATUS.CLOSED,
+    ];
+    filter.status = status
+      ? (managerVisibleStatuses.includes(status) ? status : '__none__')
+      : { $in: managerVisibleStatuses };
+  } else {
+    // ADMIN sees everything
+    if (status) filter.status = status;
+  }
+
+  return filter;
+}
+
 // ── GET /api/jobs ────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
@@ -1200,78 +1278,8 @@ router.get('/', async (req, res) => {
       status, assignedTechnician, jobType, internal, customer, sort, offset, from, to, mine,
       page = 1, limit = 20,
     } = req.query;
-    let filter = {};
+    let filter = await visibleJobsFilter(req.user, status);
 
-    if (req.user.role === ROLES.TECHNICIAN) {
-      const techVisibleStatuses = [
-        JOB_STATUS.ASSIGNED,
-        JOB_STATUS.IN_PROGRESS,
-        JOB_STATUS.COMPLETED,
-        JOB_STATUS.BILLED,
-        JOB_STATUS.PAID,
-        JOB_STATUS.CLOSED,
-      ];
-      const returnExtraStatuses = [JOB_STATUS.TENTATIVE, JOB_STATUS.CONFIRMED];
-      const statusConstraint = status
-        ? techVisibleStatuses.includes(status) || returnExtraStatuses.includes(status)
-          ? { status }
-          : { status: '__none__' }
-        : null;
-
-      const myParentIds = await Job.find({
-        $or: [
-          { assignedTechnician: req.user._id },
-          { secondaryAssignedTechnician: req.user._id },
-        ],
-      }).distinct('_id');
-
-      const returnVisitBranch =
-        myParentIds.length > 0
-          ? {
-            $and: [
-              { parentJob: { $in: myParentIds } },
-              { jobVisitKind: 'RETURN' },
-              statusConstraint
-                ? statusConstraint
-                : { status: { $in: [...techVisibleStatuses, ...returnExtraStatuses] } },
-            ],
-          }
-          : { _id: { $exists: false } };
-
-      const assignedBranch = {
-        $and: [
-          {
-            $or: [
-              { assignedTechnician: req.user._id },
-              { secondaryAssignedTechnician: req.user._id },
-            ],
-          },
-          statusConstraint
-            ? statusConstraint
-            : { status: { $in: techVisibleStatuses } },
-        ],
-      };
-
-      filter.$or = [assignedBranch, returnVisitBranch];
-    } else if (req.user.role === ROLES.OFFICE_MANAGER) {
-      // Managers see everything including TENTATIVE
-      const managerVisibleStatuses = [
-        JOB_STATUS.TENTATIVE,
-        JOB_STATUS.CONFIRMED,
-        JOB_STATUS.ASSIGNED,
-        JOB_STATUS.IN_PROGRESS,
-        JOB_STATUS.COMPLETED,
-        JOB_STATUS.BILLED,
-        JOB_STATUS.PAID,
-        JOB_STATUS.CLOSED,
-      ];
-      filter.status = status
-        ? (managerVisibleStatuses.includes(status) ? status : '__none__')
-        : { $in: managerVisibleStatuses };
-    } else {
-      // ADMIN sees everything
-      if (status) filter.status = status;
-    }
     if (assignedTechnician && req.user.role !== ROLES.TECHNICIAN) {
       filter.assignedTechnician = assignedTechnician;
     }
@@ -1329,6 +1337,23 @@ router.get('/', async (req, res) => {
         pages: Math.ceil(total / parseInt(limit)),
       },
     });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ── GET /api/jobs/scheduled-years ───────────────────────────────────
+// Years with at least one job this user can see, newest first. For the Jobs page's Period
+// filter: which years are worth offering for "Custom month", instead of a guessed range.
+router.get('/scheduled-years', async (req, res) => {
+  try {
+    const filter = await visibleJobsFilter(req.user);
+    const rows = await Job.aggregate([
+      { $match: { ...filter, scheduledDate: { $regex: /^\d{4}-\d{2}-\d{2}$/ } } },
+      { $group: { _id: { $substrCP: ['$scheduledDate', 0, 4] } } },
+      { $sort: { _id: -1 } },
+    ]);
+    res.json({ success: true, data: rows.map((row) => Number(row._id)) });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
